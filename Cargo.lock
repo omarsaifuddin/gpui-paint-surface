@@ -2166,6 +2166,7 @@ dependencies = [
  "gpui_macros",
  "gpui_platform",
  "gpui_platform_web",
+ "gpui_renderer_d3d11",
  "gpui_scheduler",
  "gpui_shared_string",
  "gpui_util",
