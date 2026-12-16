@@ -1172,6 +1172,10 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    /// A view of a 2D texture made on the window renderer's D3D11 device, drawn like an
+    /// image (straight alpha). The application renders into it and owns its synchronization.
+    #[cfg(target_os = "windows")]
+    pub texture: windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
 }
 
 impl From<PaintSurface> for Primitive {

@@ -6051,6 +6051,34 @@ impl Window {
         });
     }
 
+    /// Paint a texture into the scene for the next frame at the current z-index, filling
+    /// `bounds` and clipped to the content mask, like an image with straight alpha.
+    ///
+    /// `texture` must be a view of a 2D texture created on the D3D11 device the window renders
+    /// with; a view from another device is skipped. The application renders into the texture and
+    /// must finish writing it before the frame is drawn.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    #[cfg(target_os = "windows")]
+    pub fn paint_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        texture: windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
+    ) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            texture,
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         self.image_atlas_cache.request_drop(

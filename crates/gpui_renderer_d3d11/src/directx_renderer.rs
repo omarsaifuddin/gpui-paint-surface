@@ -128,6 +128,9 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    /// Surfaces draw with the polychrome sprite shaders, one instance each, from their own
+    /// buffer, each with its own texture bound.
+    surfaces: PipelineState<PolychromeSprite>,
 }
 
 struct DirectXGlobalElements {
@@ -486,7 +489,7 @@ impl D3D11Renderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces, range),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
@@ -755,6 +758,13 @@ impl D3D11Renderer {
             )?;
         }
 
+        if !scene.surfaces.is_empty() {
+            let sprites: Vec<PolychromeSprite> = scene.surfaces.iter().map(surface_sprite).collect();
+            self.pipelines
+                .surfaces
+                .update_buffer(&devices.device, &devices.device_context, &sprites)?;
+        }
+
         Ok(())
     }
 
@@ -900,9 +910,30 @@ impl D3D11Renderer {
         )
     }
 
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
-            return Ok(());
+    /// Draws `surfaces[range]`, each instance of the surface pipeline (uploaded in scene order)
+    /// with its own texture. A surface made on another device is skipped.
+    fn draw_surfaces(&mut self, surfaces: &[PaintSurface], range: std::ops::Range<usize>) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let batch_params = self
+            .globals
+            .batch_params_buffer
+            .as_ref()
+            .context("batch params buffer missing")?;
+        for index in range {
+            let texture = &surfaces[index].texture;
+            // SAFETY: GetDevice only reads the view's device and adds a reference to it.
+            let device = unsafe { texture.GetDevice() };
+            if device.as_ref().map(|d| d.as_raw()) != Ok(devices.device.as_raw()) {
+                continue;
+            }
+            self.pipelines.surfaces.draw_range_with_texture(
+                &devices.device_context,
+                &[Some(texture.clone())],
+                batch_params,
+                slice::from_ref(&self.globals.sampler),
+                index as u32,
+                1,
+            )?;
         }
         Ok(())
     }
@@ -1062,6 +1093,13 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state(device)?,
         )?;
+        let surfaces = PipelineState::new(
+            device,
+            "surface_pipeline",
+            ShaderModule::PolychromeSprite,
+            4,
+            create_blend_state(device)?,
+        )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
         Ok(Self {
@@ -1075,6 +1113,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surfaces,
         })
     }
 }
@@ -1831,5 +1870,35 @@ pub(crate) mod shader_resources {
             "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
         );
         Ok(bytes)
+    }
+}
+
+/// A surface as a polychrome sprite: the whole of its texture over its bounds, opaque to the
+/// sprite shader's straight alpha blend.
+fn surface_sprite(surface: &PaintSurface) -> PolychromeSprite {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: GetResource adds a reference to the view's resource; GetDesc only fills `desc`.
+    unsafe {
+        if let Ok(texture) = surface.texture.GetResource().and_then(|r| r.cast::<ID3D11Texture2D>()) {
+            texture.GetDesc(&mut desc);
+        }
+    }
+    PolychromeSprite {
+        order: surface.order,
+        pad: 0,
+        tile: gpui::AtlasTile {
+            texture_id: AtlasTextureId { index: 0, kind: gpui::AtlasTextureKind::Polychrome },
+            tile_id: gpui::TileId(0),
+            padding: 0,
+            bounds: gpui::Bounds {
+                origin: gpui::point(DevicePixels(0), DevicePixels(0)),
+                size: gpui::size(DevicePixels(desc.Width as i32), DevicePixels(desc.Height as i32)),
+            },
+        },
+        grayscale: false.into(),
+        opacity: 1.,
+        bounds: surface.bounds,
+        content_mask: surface.content_mask.clone(),
+        corner_radii: Default::default(),
     }
 }

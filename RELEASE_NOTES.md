@@ -42,6 +42,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui_renderer_d3d11: Draw `Window::paint_surface` on Windows, from an `ID3D11ShaderResourceView` made on the window renderer's device; views from another device are skipped.
+
 ### Changed
 
 ### Fixed
