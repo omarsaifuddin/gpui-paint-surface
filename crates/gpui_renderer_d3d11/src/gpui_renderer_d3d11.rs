@@ -16,6 +16,39 @@ use windows::Win32::Foundation::HWND;
 use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 pub use directx_renderer::D3D11Renderer;
 
+/// The renderer's D3D11 device, for an application that draws its own content into textures
+/// and paints them with `Window::paint_surface`, which only draws textures made on this
+/// device. Render on the thread GPUI renders on.
+pub mod external {
+    use std::sync::Mutex;
+    use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext};
+
+    struct Shared {
+        device: Option<(ID3D11Device, ID3D11DeviceContext)>,
+        /// Bumped when the device is replaced: textures made on the old one are gone.
+        generation: u64,
+    }
+
+    // SAFETY: the device is free-threaded; the context is only used on the thread GPUI
+    // renders on, as the module's contract says.
+    unsafe impl Send for Shared {}
+
+    static SHARED: Mutex<Shared> = Mutex::new(Shared { device: None, generation: 0 });
+
+    /// The renderer's device and its immediate context, and which device it is (it changes
+    /// when the device is lost and made again).
+    pub fn device() -> Option<(ID3D11Device, ID3D11DeviceContext, u64)> {
+        let s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        s.device.clone().map(|(d, c)| (d, c, s.generation))
+    }
+
+    pub(crate) fn set_device(device: &ID3D11Device, context: &ID3D11DeviceContext) {
+        let mut s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        s.device = Some((device.clone(), context.clone()));
+        s.generation += 1;
+    }
+}
+
 /// Text rendering preferences used by the D3D11 glyph shaders.
 #[derive(Clone, Copy)]
 pub struct FontRenderingParams {
