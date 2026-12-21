@@ -1,9 +1,17 @@
-//! `Window::paint_surface` on D3D11, drawn headlessly into a hidden window's target and read
-//! back: orientation and channel order, opacity over what's beneath, clipping, draw order, a
-//! view of a lower mip, and views the renderer must skip.
+//! GPU surfaces on D3D11, drawn headlessly into a hidden window's target and read back:
+//! orientation and channel order, opacity, alpha modes, sRGB views, corners, clipping, draw
+//! order among surfaces, images and glyph-like sprites, a view of a lower mip, offscreen passes
+//! and their state isolation, device recovery, and sources the renderer must skip.
+
+// D3D11 passes aren't Send: GPUI runs them on its render thread.
+#![allow(clippy::arc_with_non_send_sync)]
+
+use std::{borrow::Cow, sync::Arc};
 
 use gpui::{
-    Bounds, ContentMask, DevicePixels, PaintSurface, ScaledPixels, Scene,
+    AlphaMode, AtlasKey, Bounds, ContentMask, Corners, DevicePixels, Hsla, ImageId,
+    MonochromeSprite, PaintSurface, PolychromeSprite, Primitive, RenderImageParams,
+    RenderSvgParams, ScaledPixels, Scene, SurfaceSource, SurfaceTexture, TransformationMatrix,
     WindowBackgroundAppearance, point, size,
 };
 use image::RgbaImage;
@@ -142,25 +150,244 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
     }
 }
 
-fn surface(texture: ID3D11ShaderResourceView, bounds: Bounds<ScaledPixels>) -> PaintSurface {
+fn surface(source: impl Into<SurfaceSource>, bounds: Bounds<ScaledPixels>) -> PaintSurface {
     PaintSurface {
         order: 0,
         bounds,
         content_mask: ContentMask { bounds },
+        corner_radii: Corners::default(),
         opacity: 1.,
-        texture,
+        alpha_mode: AlphaMode::Straight,
+        source: source.into(),
     }
 }
 
 fn render(renderer: &mut D3D11Renderer, surfaces: Vec<PaintSurface>) -> RgbaImage {
+    render_primitives(
+        renderer,
+        surfaces.into_iter().map(Primitive::from).collect(),
+    )
+}
+
+fn render_primitives(renderer: &mut D3D11Renderer, primitives: Vec<Primitive>) -> RgbaImage {
     let mut scene = Scene::default();
-    for s in surfaces {
-        scene.insert_primitive(s);
+    for primitive in primitives {
+        scene.insert_primitive(primitive);
     }
     scene.finish();
     renderer
         .render_to_image(&scene, WindowBackgroundAppearance::Opaque)
         .expect("render")
+}
+
+/// A texture of one format and colour, viewed as `view_format`.
+fn formatted(
+    device: &ID3D11Device,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    view_format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    texel: [u8; 4],
+) -> ID3D11ShaderResourceView {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 1,
+        Height: 1,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        ..Default::default()
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: texel.as_ptr().cast(),
+        SysMemPitch: 4,
+        SysMemSlicePitch: 0,
+    };
+    let view_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: view_format,
+        ViewDimension: windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+            },
+        },
+    };
+    // SAFETY: `data` points at the live texel for the call.
+    unsafe {
+        let mut tex = None;
+        device
+            .CreateTexture2D(&desc, Some(&data), Some(&mut tex))
+            .unwrap();
+        let mut view = None;
+        device
+            .CreateShaderResourceView(&tex.unwrap(), Some(&view_desc), Some(&mut view))
+            .unwrap();
+        view.unwrap()
+    }
+}
+
+/// A polychrome atlas image of one BGRA colour, as GPUI draws `img`.
+fn image(
+    renderer: &D3D11Renderer,
+    id: usize,
+    bgra: [u8; 4],
+    bounds: Bounds<ScaledPixels>,
+) -> Primitive {
+    let bytes: Vec<u8> = (0..16).flat_map(|_| bgra).collect();
+    let tile = renderer
+        .sprite_atlas()
+        .get_or_insert_with(
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            }),
+            &mut || {
+                Ok(Some((
+                    size(DevicePixels(4), DevicePixels(4)),
+                    Cow::Owned(bytes.clone()),
+                )))
+            },
+        )
+        .unwrap()
+        .unwrap();
+    PolychromeSprite {
+        order: 0,
+        pad: 0,
+        tile,
+        grayscale: false.into(),
+        opacity: 1.,
+        bounds,
+        content_mask: ContentMask { bounds },
+        corner_radii: Corners::default(),
+    }
+    .into()
+}
+
+/// A solid monochrome atlas sprite, the way text glyphs are drawn.
+fn glyph(renderer: &D3D11Renderer, color: Hsla, bounds: Bounds<ScaledPixels>) -> Primitive {
+    let tile = renderer
+        .sprite_atlas()
+        .get_or_insert_with(
+            AtlasKey::Svg(RenderSvgParams {
+                path: "solid".into(),
+                size: size(DevicePixels(4), DevicePixels(4)),
+            }),
+            &mut || {
+                Ok(Some((
+                    size(DevicePixels(4), DevicePixels(4)),
+                    Cow::Owned(vec![255; 16]),
+                )))
+            },
+        )
+        .unwrap()
+        .unwrap();
+    MonochromeSprite {
+        order: 0,
+        animation: Default::default(),
+        tile,
+        bounds,
+        content_mask: ContentMask { bounds },
+        color,
+        transformation: TransformationMatrix::unit(),
+    }
+    .into()
+}
+
+/// A pass that clears its own target to a colour, leaving odd state bound behind it.
+#[derive(Debug)]
+struct ClearPass {
+    texture: ID3D11Texture2D,
+    target: ID3D11RenderTargetView,
+    view: ID3D11ShaderResourceView,
+    color: [f32; 4],
+    runs: std::cell::Cell<u32>,
+}
+
+impl ClearPass {
+    fn new(device: &ID3D11Device, color: [f32; 4]) -> Self {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 8,
+            Height: 8,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+            ..Default::default()
+        };
+        // SAFETY: plain creation on the test's device.
+        unsafe {
+            let mut texture = None;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut texture))
+                .unwrap();
+            let texture = texture.unwrap();
+            let (mut target, mut view) = (None, None);
+            device
+                .CreateRenderTargetView(&texture, None, Some(&mut target))
+                .unwrap();
+            device
+                .CreateShaderResourceView(&texture, None, Some(&mut view))
+                .unwrap();
+            Self {
+                texture,
+                target: target.unwrap(),
+                view: view.unwrap(),
+                color,
+                runs: Default::default(),
+            }
+        }
+    }
+}
+
+impl gpui::D3D11Surface for ClearPass {
+    fn encode(
+        &self,
+        _device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+    ) -> anyhow::Result<SurfaceTexture> {
+        let _ = &self.texture;
+        self.runs.set(self.runs.get() + 1);
+        // SAFETY: the target belongs to the window's device; the bindings are left behind
+        // on purpose, to show GPUI's own state comes back.
+        unsafe {
+            context.ClearRenderTargetView(&self.target, &self.color);
+            context.OMSetRenderTargets(Some(&[Some(self.target.clone())]), None);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: 1.,
+                Height: 1.,
+                MaxDepth: 1.,
+                ..Default::default()
+            }]));
+            // GPUI sets its rasterizer state once, not per frame: a scissor left here would
+            // clip everything it draws, unless the pass ran in a state of its own.
+            let desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                ScissorEnable: true.into(),
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            };
+            let mut rasterizer = None;
+            _device.CreateRasterizerState(&desc, Some(&mut rasterizer))?;
+            context.RSSetState(rasterizer.as_ref());
+            context.RSSetScissorRects(Some(&[windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 1,
+                bottom: 1,
+            }]));
+        }
+        SurfaceTexture::new(self.view.clone())
+    }
 }
 
 #[track_caller]
@@ -375,4 +602,189 @@ fn the_window_device_is_the_session_device() {
     let session = D3D11Session::new(true).unwrap();
     let (a, b) = (harness_on(&session), harness_on(&session));
     assert_eq!(a.device.as_raw(), b.device.as_raw());
+}
+
+#[test]
+fn premultiplied_texels_blend_like_their_straight_equivalent() {
+    let mut h = harness();
+    // Blue at half alpha, premultiplied: (0, 0, 128, 128).
+    let mut half_blue = surface(solid(&h.device, [0, 0, 128, 128]), rect(0., 0., 64., 64.));
+    half_blue.alpha_mode = AlphaMode::Premultiplied;
+    let image = render(
+        &mut h.renderer,
+        vec![
+            surface(solid(&h.device, WHITE), rect(0., 0., 64., 64.)),
+            half_blue,
+        ],
+    );
+    assert_near(&image, 32, 32, [127, 127, 255, 255]);
+}
+
+#[test]
+fn opaque_surfaces_ignore_texel_alpha() {
+    let mut h = harness();
+    let mut clear_red = surface(solid(&h.device, [255, 0, 0, 0]), rect(0., 0., 64., 64.));
+    clear_red.alpha_mode = AlphaMode::Opaque;
+    let image = render(
+        &mut h.renderer,
+        vec![
+            surface(solid(&h.device, WHITE), rect(0., 0., 64., 64.)),
+            clear_red,
+        ],
+    );
+    assert_near(&image, 32, 32, RED);
+}
+
+#[test]
+fn srgb_views_show_the_stored_texels() {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    };
+    let mut h = harness();
+    let grey = [100, 150, 200, 255];
+    let srgb = formatted(
+        &h.device,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        grey,
+    );
+    assert!(SurfaceTexture::new(srgb.clone()).unwrap().is_srgb());
+    let image = render(&mut h.renderer, vec![surface(srgb, rect(0., 0., 64., 64.))]);
+    assert_near(&image, 32, 32, grey);
+}
+
+#[test]
+fn rounded_corners_clip_like_an_image() {
+    let mut h = harness();
+    let mut red = surface(solid(&h.device, RED), rect(0., 0., 64., 64.));
+    red.corner_radii = Corners::all(ScaledPixels(20.));
+    let image = render(
+        &mut h.renderer,
+        vec![
+            surface(solid(&h.device, WHITE), rect(0., 0., 64., 64.)),
+            red,
+        ],
+    );
+    assert_near(&image, 1, 1, WHITE);
+    assert_near(&image, 62, 62, WHITE);
+    assert_near(&image, 32, 32, RED);
+    assert_near(&image, 32, 1, RED);
+}
+
+#[test]
+fn surfaces_interleave_with_images_and_glyphs() {
+    let mut h = harness();
+    let red_glyph = glyph(&h.renderer, gpui::red(), rect(16., 16., 32., 32.));
+    let green_image = image(&h.renderer, 1, [0, 255, 0, 255], rect(0., 0., 32., 64.));
+    let primitives = vec![
+        surface(solid(&h.device, BLUE), rect(0., 0., 64., 64.)).into(),
+        // Text over the surface…
+        red_glyph,
+        // …an image over both on the left, and a surface over all of it at the bottom right.
+        green_image,
+        surface(solid(&h.device, WHITE), rect(40., 40., 24., 24.)).into(),
+    ];
+    let image = render_primitives(&mut h.renderer, primitives);
+    assert_near(&image, 56, 8, BLUE);
+    assert_near(&image, 36, 24, RED);
+    assert_near(&image, 8, 24, GREEN);
+    assert_near(&image, 24, 24, GREEN);
+    assert_near(&image, 52, 52, WHITE);
+}
+
+#[test]
+fn passes_run_in_their_own_state_and_draw() {
+    let mut h = harness();
+    let pass = Arc::new(ClearPass::new(&h.device, [0., 1., 0., 1.]));
+    let image = render(
+        &mut h.renderer,
+        vec![
+            surface(
+                pass.clone() as Arc<dyn gpui::D3D11Surface>,
+                rect(0., 0., 32., 64.),
+            ),
+            // Drawn after the pass left its 1x1 viewport and own target bound.
+            surface(solid(&h.device, BLUE), rect(32., 0., 32., 64.)),
+        ],
+    );
+    assert_near(&image, 16, 32, GREEN);
+    assert_near(&image, 48, 32, BLUE);
+    assert_eq!(pass.runs.get(), 1);
+}
+
+#[test]
+fn a_replayed_scene_runs_its_passes_again() {
+    let mut h = harness();
+    let pass = Arc::new(ClearPass::new(&h.device, [1., 0., 0., 1.]));
+    let mut first = Scene::default();
+    first.insert_primitive(surface(
+        pass.clone() as Arc<dyn gpui::D3D11Surface>,
+        rect(0., 0., 64., 64.),
+    ));
+    first.finish();
+    let mut second = Scene::default();
+    second.replay(0..first.len(), &first);
+    second.finish();
+    h.renderer
+        .render_to_image(&first, WindowBackgroundAppearance::Opaque)
+        .unwrap();
+    let image = h
+        .renderer
+        .render_to_image(&second, WindowBackgroundAppearance::Opaque)
+        .unwrap();
+    assert_near(&image, 32, 32, RED);
+    assert_eq!(pass.runs.get(), 2);
+}
+
+#[test]
+fn sources_for_other_renderers_are_skipped() {
+    let mut h = harness();
+    let image = render(
+        &mut h.renderer,
+        vec![
+            surface(solid(&h.device, WHITE), rect(0., 0., 64., 64.)),
+            surface(
+                SurfaceSource::Renderer(Arc::new(())),
+                rect(0., 0., 64., 64.),
+            ),
+            surface(solid(&h.device, GREEN), rect(0., 32., 64., 32.)),
+        ],
+    );
+    assert_near(&image, 32, 16, WHITE);
+    assert_near(&image, 32, 48, GREEN);
+}
+
+#[test]
+fn after_device_recovery_old_textures_are_skipped_and_new_ones_draw() {
+    let mut h = harness();
+    let old = solid(&h.device, RED);
+    let old_pass = Arc::new(ClearPass::new(&h.device, [1., 0., 0., 1.]));
+    render(
+        &mut h.renderer,
+        vec![surface(
+            old_pass as Arc<dyn gpui::D3D11Surface>,
+            rect(0., 0., 8., 8.),
+        )],
+    );
+    let replacement = D3D11Session::new(true).unwrap();
+    replacement.recover_renderer(&mut h.renderer).unwrap();
+    h.renderer.mark_drawable();
+    let (device, _) = h.renderer.device().unwrap();
+    assert_ne!(
+        device.as_raw(),
+        h.device.as_raw(),
+        "recovery made a new device"
+    );
+    let pass = Arc::new(ClearPass::new(&device, [0., 0., 1., 1.]));
+    let image = render(
+        &mut h.renderer,
+        vec![
+            surface(solid(&device, WHITE), rect(0., 0., 64., 64.)),
+            surface(old, rect(0., 0., 64., 32.)),
+            surface(pass as Arc<dyn gpui::D3D11Surface>, rect(0., 32., 64., 32.)),
+        ],
+    );
+    assert_near(&image, 32, 16, WHITE);
+    assert_near(&image, 32, 48, BLUE);
+    h.device = device;
 }

@@ -1089,13 +1089,9 @@ impl PlatformWindow for WindowsWindow {
         self.state.renderer.borrow().gpu_specs().log_err()
     }
 
-    fn d3d11_device(
-        &self,
-    ) -> Option<(
-        windows::Win32::Graphics::Direct3D11::ID3D11Device,
-        windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
-    )> {
-        self.state.renderer.borrow().device()
+    fn gpu_context(&self) -> Option<gpui::GpuContext> {
+        let (device, context) = self.state.renderer.borrow().device()?;
+        Some(gpui::GpuContext::D3D11 { device, context })
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {

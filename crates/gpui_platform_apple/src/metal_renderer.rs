@@ -2,8 +2,8 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, ContentMask, Corners, DevicePixels, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -136,6 +136,7 @@ pub struct MetalRenderer {
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    rgba_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
@@ -150,6 +151,11 @@ pub struct MetalRenderer {
 }
 
 impl MetalRenderer {
+    /// The device this renderer draws with.
+    pub fn device(&self) -> &Retained<ProtocolObject<dyn MTLDevice>> {
+        &self.device
+    }
+
     /// Creates a new MetalRenderer with a CAMetalLayer for window-based rendering.
     pub fn new(
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
@@ -343,6 +349,15 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
             true,
         )?;
+        let rgba_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "rgba",
+            "surface_vertex",
+            "rgba_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+        )?;
         let surfaces_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -403,6 +418,7 @@ impl MetalRenderer {
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
+            rgba_pipeline_state,
             native_views_pipeline_state,
             depth_write_state,
             depth_test_state,
@@ -715,6 +731,23 @@ impl MetalRenderer {
         let command_buffer = command_queue
             .commandBuffer()
             .context("creating command buffer")?;
+        // Passes are encoded in paint order before the window pass; textures are drawn as given.
+        let frames: Vec<_> = scene
+            .surfaces
+            .iter()
+            .map(|surface| match &surface.source {
+                gpui::SurfaceSource::Surface(_) => None,
+                gpui::SurfaceSource::MetalTexture(texture) => Some(texture.clone()),
+                gpui::SurfaceSource::Metal(frame) => frame
+                    .encode(&self.device, &command_buffer)
+                    .map_err(|error| log::error!("Metal surface pass: {error:#}"))
+                    .ok(),
+                gpui::SurfaceSource::Renderer(_) => {
+                    log::warn!("skipping a GPU surface that isn't a Metal surface");
+                    None
+                }
+            })
+            .collect();
         let alpha = if self.opaque { 1. } else { 0. };
         let depth_texture = self.depth_texture_matching(texture)?;
 
@@ -808,6 +841,7 @@ impl MetalRenderer {
                     ),
                 PrimitiveBatch::Surfaces(range) => {
                     if let Err(error) = self.draw_surfaces(
+                        &frames[range.clone()],
                         &scene.surfaces[range.clone()],
                         range.start,
                         instance_bindings,
@@ -1183,6 +1217,7 @@ impl MetalRenderer {
 
     fn draw_surfaces(
         &mut self,
+        frames: &[Option<Retained<ProtocolObject<dyn MTLTexture>>>],
         surfaces: &[PaintSurface],
         first_surface: usize,
         instance_bindings: &InstanceBindings,
@@ -1193,7 +1228,6 @@ impl MetalRenderer {
             return Ok(());
         }
 
-        command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
         // SAFETY: The SurfaceBounds instances match the shader layout and slot.
         // Metal retains the buffers, and writer.finish publishes CPU writes before submission.
         unsafe {
@@ -1202,10 +1236,48 @@ impl MetalRenderer {
                 instance_bindings.surfaces.offset,
                 SurfaceInputIndex::Surfaces as usize,
             );
+            // The fragment shaders read the surface's corners, opacity and alpha mode too.
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.surfaces.buffer),
+                instance_bindings.surfaces.offset,
+                SurfaceInputIndex::Surfaces as usize,
+            );
         }
 
         for (index, surface) in surfaces.iter().enumerate() {
-            let image_buffer = &surface.image_buffer;
+            let gpui::SurfaceSource::Surface(image_buffer) = &surface.source else {
+                let Some(texture) = &frames[index] else {
+                    continue;
+                };
+                let srgb = u32::from(matches!(
+                    texture.pixelFormat(),
+                    MTLPixelFormat::BGRA8Unorm_sRGB
+                        | MTLPixelFormat::RGBA8Unorm_sRGB
+                        | MTLPixelFormat::BGR10_XR_sRGB
+                        | MTLPixelFormat::BGRA10_XR_sRGB
+                ));
+                command_encoder.setRenderPipelineState(&self.rgba_pipeline_state);
+                // SAFETY: The surface instance is uploaded above. Metal retains the sampled
+                // texture and copies the flag.
+                unsafe {
+                    command_encoder.setFragmentTexture_atIndex(Some(texture), 0);
+                    command_encoder.setFragmentBytes_length_atIndex(
+                        ptr::NonNull::from(&srgb).cast(),
+                        mem::size_of_val(&srgb),
+                        SurfaceInputIndex::Srgb as usize,
+                    );
+                    command_encoder
+                        .drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                            MTLPrimitiveType::TriangleStrip,
+                            0,
+                            4,
+                            1,
+                            first_surface + index,
+                        );
+                }
+                continue;
+            };
+            command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
             let texture_size = size(
                 DevicePixels::from(CVPixelBufferGetWidth(image_buffer) as i32),
                 DevicePixels::from(CVPixelBufferGetHeight(image_buffer) as i32),
@@ -1444,11 +1516,17 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
         surfaces: writer.write_iter(scene.surfaces.iter().map(|surface| SurfaceBounds {
             bounds: surface.bounds,
             content_mask: surface.content_mask,
+            corner_radii: surface.corner_radii,
+            opacity: surface.opacity,
+            flags: surface.alpha_mode.shader_bits(),
         }))?,
         native_views: writer.write_iter(scene.native_views.iter().map(|native_view| {
             SurfaceBounds {
                 bounds: native_view.bounds,
                 content_mask: native_view.content_mask,
+                corner_radii: Corners::default(),
+                opacity: 1.,
+                flags: 0,
             }
         }))?,
     })
@@ -1628,6 +1706,8 @@ enum SurfaceInputIndex {
     TextureSize = 3,
     YTexture = 4,
     CbCrTexture = 5,
+    /// Per draw: 1 when the texture is an sRGB view whose texels must be encoded again.
+    Srgb = 6,
 }
 
 #[repr(C)]
@@ -1637,11 +1717,15 @@ enum PathTileInputIndex {
     Paints = 4,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[repr(C)]
 pub struct SurfaceBounds {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
+    pub opacity: f32,
+    /// The alpha mode's shader bits (`AlphaMode::shader_bits`).
+    pub flags: u32,
 }
 
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -1840,8 +1924,10 @@ mod tests {
             order: 0,
             bounds,
             content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
             opacity: 1.,
-            image_buffer: image_buffer.clone(),
+            alpha_mode: gpui::AlphaMode::Straight,
+            source: gpui::SurfaceSource::Surface(image_buffer.clone()),
         });
         drop(image_buffer);
         scene.finish();
@@ -1894,5 +1980,263 @@ mod tests {
         command_buffer.waitUntilCompleted();
         assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
         assert_eq!(read_texture_to_image(&target_texture).unwrap(), image);
+    }
+}
+
+/// GPU surfaces on Metal, drawn headlessly and read back: the same contract as the D3D11
+/// renderer's surface tests (orientation, opacity, alpha modes, sRGB, corners, passes).
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+    use gpui::{AlphaMode, SurfaceSource};
+
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    fn renderer() -> MetalRenderer {
+        MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default()))).unwrap()
+    }
+
+    /// A shared `width`-wide texture of RGBA texels (top row first) in `format`.
+    fn texture(
+        device: &ProtocolObject<dyn MTLDevice>,
+        width: usize,
+        rgba: &[[u8; 4]],
+        format: MTLPixelFormat,
+    ) -> Retained<ProtocolObject<dyn MTLTexture>> {
+        let height = rgba.len() / width;
+        let descriptor = MTLTextureDescriptor::new();
+        // SAFETY: small, valid dimensions.
+        unsafe {
+            descriptor.setWidth(width);
+            descriptor.setHeight(height);
+        }
+        descriptor.setPixelFormat(format);
+        descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
+        descriptor.setStorageMode(MTLStorageMode::Shared);
+        let texture = device.newTextureWithDescriptor(&descriptor).unwrap();
+        let bgra: Vec<u8> = rgba
+            .iter()
+            .flat_map(|[r, g, b, a]| [*b, *g, *r, *a])
+            .collect();
+        let region = MTLRegion {
+            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            size: MTLSize {
+                width,
+                height,
+                depth: 1,
+            },
+        };
+        // SAFETY: `bgra` holds width * height texels for the call.
+        unsafe {
+            texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region,
+                0,
+                ptr::NonNull::from(bgra.as_slice()).cast(),
+                width * 4,
+            );
+        }
+        texture
+    }
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(w), ScaledPixels(h)),
+        }
+    }
+
+    fn surface(source: SurfaceSource, bounds: Bounds<ScaledPixels>) -> PaintSurface {
+        PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+            opacity: 1.,
+            alpha_mode: AlphaMode::Straight,
+            source,
+        }
+    }
+
+    fn render(renderer: &mut MetalRenderer, surfaces: Vec<PaintSurface>) -> RgbaImage {
+        let mut scene = Scene::default();
+        for surface in surfaces {
+            scene.insert_primitive(surface);
+        }
+        scene.finish();
+        renderer
+            .render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(64)))
+            .unwrap()
+    }
+
+    #[track_caller]
+    fn assert_near(image: &RgbaImage, x: u32, y: u32, want: [u8; 4]) {
+        let got = image.get_pixel(x, y).0;
+        let close = got
+            .iter()
+            .zip(want)
+            .take(3)
+            .all(|(&g, w)| g.abs_diff(w) <= 2);
+        assert!(close, "pixel ({x}, {y}) is {got:?}, want {want:?}");
+    }
+
+    fn white(renderer: &MetalRenderer) -> PaintSurface {
+        let t = texture(&renderer.device, 1, &[WHITE], MTLPixelFormat::BGRA8Unorm);
+        surface(SurfaceSource::MetalTexture(t), rect(0., 0., 64., 64.))
+    }
+
+    #[test]
+    fn textures_keep_orientation_and_channel_order() {
+        let mut r = renderer();
+        let (red, green, blue) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]);
+        let rows = [[red, red, green, green], [blue, blue, WHITE, WHITE]];
+        let texels: Vec<_> = (0..4).flat_map(|y| rows[y / 2]).collect();
+        let t = texture(&r.device, 4, &texels, MTLPixelFormat::BGRA8Unorm);
+        let image = render(
+            &mut r,
+            vec![surface(
+                SurfaceSource::MetalTexture(t),
+                rect(0., 0., 64., 64.),
+            )],
+        );
+        assert_near(&image, 16, 16, red);
+        assert_near(&image, 48, 16, green);
+        assert_near(&image, 16, 48, blue);
+        assert_near(&image, 48, 48, WHITE);
+    }
+
+    #[test]
+    fn opacity_and_alpha_modes() {
+        let mut r = renderer();
+        let red = texture(
+            &r.device,
+            1,
+            &[[255, 0, 0, 255]],
+            MTLPixelFormat::BGRA8Unorm,
+        );
+        let mut faded = surface(SurfaceSource::MetalTexture(red), rect(0., 0., 64., 16.));
+        faded.opacity = 0.5;
+        let premultiplied_blue = texture(
+            &r.device,
+            1,
+            &[[0, 0, 128, 128]],
+            MTLPixelFormat::BGRA8Unorm,
+        );
+        let mut premultiplied = surface(
+            SurfaceSource::MetalTexture(premultiplied_blue),
+            rect(0., 16., 64., 16.),
+        );
+        premultiplied.alpha_mode = AlphaMode::Premultiplied;
+        let clear_green = texture(&r.device, 1, &[[0, 255, 0, 0]], MTLPixelFormat::BGRA8Unorm);
+        let mut opaque = surface(
+            SurfaceSource::MetalTexture(clear_green),
+            rect(0., 32., 64., 16.),
+        );
+        opaque.alpha_mode = AlphaMode::Opaque;
+        let base = white(&r);
+        let image = render(&mut r, vec![base, faded, premultiplied, opaque]);
+        assert_near(&image, 32, 8, [255, 128, 128, 255]);
+        assert_near(&image, 32, 24, [127, 127, 255, 255]);
+        assert_near(&image, 32, 40, [0, 255, 0, 255]);
+        assert_near(&image, 32, 56, WHITE);
+    }
+
+    #[test]
+    fn srgb_textures_show_their_stored_texels() {
+        let mut r = renderer();
+        let grey = [100, 150, 200, 255];
+        let t = texture(&r.device, 1, &[grey], MTLPixelFormat::BGRA8Unorm_sRGB);
+        let image = render(
+            &mut r,
+            vec![surface(
+                SurfaceSource::MetalTexture(t),
+                rect(0., 0., 64., 64.),
+            )],
+        );
+        assert_near(&image, 32, 32, grey);
+    }
+
+    #[test]
+    fn rounded_corners_clip() {
+        let mut r = renderer();
+        let red = texture(
+            &r.device,
+            1,
+            &[[255, 0, 0, 255]],
+            MTLPixelFormat::BGRA8Unorm,
+        );
+        let mut rounded = surface(SurfaceSource::MetalTexture(red), rect(0., 0., 64., 64.));
+        rounded.corner_radii = Corners::all(ScaledPixels(20.));
+        let base = white(&r);
+        let image = render(&mut r, vec![base, rounded]);
+        assert_near(&image, 1, 1, WHITE);
+        assert_near(&image, 32, 32, [255, 0, 0, 255]);
+    }
+
+    #[derive(Debug)]
+    struct Clear([f64; 4], Retained<ProtocolObject<dyn MTLTexture>>);
+
+    // SAFETY: the texture is only used by the encoder GPUI runs on its frame.
+    unsafe impl Send for Clear {}
+    unsafe impl Sync for Clear {}
+
+    impl gpui::MetalSurface for Clear {
+        fn encode(
+            &self,
+            _device: &ProtocolObject<dyn MTLDevice>,
+            commands: &ProtocolObject<dyn MTLCommandBuffer>,
+        ) -> anyhow::Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+            let pass = MTLRenderPassDescriptor::new();
+            // SAFETY: colour attachment zero always exists.
+            let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+            attachment.setTexture(Some(&self.1));
+            attachment.setLoadAction(MTLLoadAction::Clear);
+            attachment.setStoreAction(MTLStoreAction::Store);
+            let [red, green, blue, alpha] = self.0;
+            attachment.setClearColor(MTLClearColor {
+                red,
+                green,
+                blue,
+                alpha,
+            });
+            commands
+                .renderCommandEncoderWithDescriptor(&pass)
+                .context("encoder")?
+                .endEncoding();
+            Ok(self.1.clone())
+        }
+    }
+
+    #[test]
+    fn passes_are_encoded_and_drawn() {
+        let mut r = renderer();
+        let target = texture(&r.device, 1, &[[0, 0, 0, 0]], MTLPixelFormat::BGRA8Unorm);
+        let pass = Arc::new(Clear([0., 0., 1., 1.], target)) as Arc<dyn gpui::MetalSurface>;
+        let base = white(&r);
+        let image = render(
+            &mut r,
+            vec![
+                base,
+                surface(SurfaceSource::Metal(pass), rect(0., 0., 32., 64.)),
+            ],
+        );
+        assert_near(&image, 16, 32, [0, 0, 255, 255]);
+        assert_near(&image, 48, 32, WHITE);
+    }
+
+    #[test]
+    fn sources_for_other_renderers_are_skipped() {
+        let mut r = renderer();
+        let base = white(&r);
+        let image = render(
+            &mut r,
+            vec![
+                base,
+                surface(
+                    SurfaceSource::Renderer(Arc::new(())),
+                    rect(0., 0., 64., 64.),
+                ),
+            ],
+        );
+        assert_near(&image, 32, 32, WHITE);
     }
 }

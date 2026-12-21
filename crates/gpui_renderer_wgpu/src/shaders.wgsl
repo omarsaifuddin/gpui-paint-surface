@@ -1460,6 +1460,49 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     return blend_color(color, input.opacity * saturate(0.5 - distance));
 }
 
+// --- application surfaces --- //
+// Textures the application renders, drawn like polychrome sprites. `pad` holds the flags:
+// bits 0-1 the alpha mode (0 straight, 1 premultiplied, 2 opaque), bit 2 an sRGB texture.
+
+// The exact sRGB encoding, inverting the sampler's decoding of an sRGB texture.
+fn surface_linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let low = c * 12.92;
+    let high = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(low, high, c > vec3<f32>(0.0031308));
+}
+
+@vertex
+fn vs_ext_surface(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> PolySpriteVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let sprite = load_poly_sprite(instance_id);
+
+    var out = PolySpriteVarying();
+    let clipped = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
+    out.position = to_device_position_impl(clipped.position);
+    out.tile_position = to_tile_position(clipped.unit_vertex, sprite.tile);
+    // Flags are read per surface: never the simple path.
+    out.sprite_id = instance_id;
+    out.opacity = sprite.opacity;
+    return out;
+}
+
+@fragment
+fn fs_ext_surface(input: PolySpriteVarying) -> @location(0) vec4<f32> {
+    var color = textureSample(t_sprite, s_sprite, input.tile_position);
+    let sprite = load_poly_sprite(input.sprite_id);
+    let alpha_mode = sprite.pad & 3u;
+    if (alpha_mode == 1u) {
+        color = vec4<f32>(select(vec3<f32>(0.0), color.rgb / color.a, color.a > 0.0), color.a);
+    } else if (alpha_mode == 2u) {
+        color.a = 1.0;
+    }
+    if ((sprite.pad & 4u) != 0u) {
+        color = vec4<f32>(surface_linear_to_srgb(color.rgb), color.a);
+    }
+    let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    return blend_color(color, input.opacity * saturate(0.5 - distance));
+}
+
 // --- surfaces --- //
 
 struct SurfaceParams {

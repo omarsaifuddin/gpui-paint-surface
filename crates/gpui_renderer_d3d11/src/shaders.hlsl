@@ -1418,3 +1418,48 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              Surfaces
+**
+*/
+
+// Application textures drawn like polychrome sprites. `pad` holds the surface's flags:
+// bits 0-1 the alpha mode (0 straight, 1 premultiplied, 2 opaque), bit 2 an sRGB view.
+static const uint SURFACE_ALPHA_MASK = 3u;
+static const uint SURFACE_PREMULTIPLIED = 1u;
+static const uint SURFACE_OPAQUE = 2u;
+static const uint SURFACE_SRGB = 4u;
+
+// The exact sRGB encoding, inverting the sampler's decoding of an sRGB view (`linear_to_srgb`
+// above is a 2.2 gamma approximation and wouldn't give back the stored texels).
+float3 surface_linear_to_srgb(float3 linear_rgb) {
+    float3 low = linear_rgb * 12.92;
+    float3 high = 1.055 * pow(max(linear_rgb, 0.0), 1.0 / 2.4) - 0.055;
+    return lerp(low, high, step(0.0031308, linear_rgb));
+}
+
+PolychromeSpriteFragmentInput surface_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    PolychromeSpriteFragmentInput output = polychrome_sprite_vertex(vertex_id, instance_id);
+    // The flags are read per surface, so never take the simple path's shortcut.
+    output.sprite_id = batch_start_index + instance_id;
+    return output;
+}
+
+float4 surface_fragment(PolychromeSpriteFragmentInput input): SV_Target {
+    float4 color = t_sprite.Sample(s_sprite, input.tile_position);
+    PolychromeSprite sprite = poly_sprites[input.sprite_id];
+    uint alpha_mode = sprite.pad & SURFACE_ALPHA_MASK;
+    if (alpha_mode == SURFACE_PREMULTIPLIED) {
+        color.rgb = color.a > 0.0 ? color.rgb / color.a : float3(0.0, 0.0, 0.0);
+    } else if (alpha_mode == SURFACE_OPAQUE) {
+        color.a = 1.0;
+    }
+    if ((sprite.pad & SURFACE_SRGB) != 0u) {
+        color.rgb = surface_linear_to_srgb(color.rgb);
+    }
+    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    color.a *= input.opacity * saturate(0.5 - distance);
+    return color;
+}

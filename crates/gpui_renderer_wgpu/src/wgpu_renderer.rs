@@ -2,8 +2,8 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PolychromeSprite, PrimitiveBatch,
+    ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -133,6 +133,8 @@ struct WgpuPipelines {
     poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
+    /// Application surfaces: polychrome sprite instances, each with its own texture.
+    ext_surfaces: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
 }
 
@@ -168,6 +170,7 @@ struct InstanceBindings {
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
+    surfaces: InstanceBinding,
 }
 
 struct WgpuBindGroupLayouts {
@@ -970,6 +973,19 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        let ext_surfaces = create_pipeline(
+            "ext_surfaces",
+            "vs_ext_surface",
+            "fs_ext_surface",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            false,
+            &shader_module,
+        );
+
         let surfaces = create_pipeline(
             "surfaces",
             "vs_surface",
@@ -993,6 +1009,7 @@ impl WgpuRendererCore {
             subpixel_sprites,
             poly_sprites,
             surfaces,
+            ext_surfaces,
             premultiplied_alpha,
         }
     }
@@ -1085,6 +1102,16 @@ impl WgpuRenderer {
 
     pub fn max_texture_size(&self) -> u32 {
         self.max_texture_size
+    }
+
+    /// The device and queue this renderer draws with, for application surfaces
+    /// ([`crate::context`]), unless its resources are released.
+    pub fn gpu_context(&self) -> Option<gpui::GpuContext> {
+        let resources = &self.core()?.resources;
+        Some(gpui::GpuContext::Renderer(Arc::new(crate::WgpuDevice {
+            device: (*resources.device).clone(),
+            queue: (*resources.queue).clone(),
+        })))
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
@@ -1382,9 +1409,17 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
+        let mut encoder =
+            self.resources()
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("main_encoder"),
+                });
+        // Surface passes record first, so the window pass reads what they draw.
+        let (surface_sprites, surface_bind_groups) = self.prepare_surfaces(scene, &mut encoder);
         let mut instance_offset = 0;
         let instance_bindings = self
-            .write_instances(scene, &mut instance_offset)
+            .write_instances(scene, &surface_sprites, &mut instance_offset)
             .with_context(|| {
                 format!(
                     "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
@@ -1423,13 +1458,6 @@ impl WgpuRendererCore {
         // indices in `scene.quads` on both transports, which the quad depths
         // rely on.
         debug_assert_eq!(instance_bindings.quads.first_instance, 0);
-
-        let mut encoder =
-            self.resources()
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("main_encoder"),
-                });
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1557,9 +1585,19 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                    PrimitiveBatch::Surfaces(range) => {
+                        let resources = self.resources();
+                        for index in range {
+                            let Some(Some(bind_group)) = surface_bind_groups.get(index) else {
+                                continue;
+                            };
+                            let instance = instance_bindings.surfaces.first_instance + index as u32;
+                            pass.set_pipeline(&resources.pipelines.ext_surfaces);
+                            pass.set_bind_group(1, &instance_bindings.surfaces.bind_group, &[]);
+                            pass.set_bind_group(2, bind_group, &[]);
+                            pass.draw(0..4, instance..instance + 1);
+                        }
+                    }
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
@@ -1611,9 +1649,71 @@ impl WgpuRendererCore {
         self.depth_texture = Some(DepthTexture { texture, view });
     }
 
+    /// Resolves each surface to a texture bind group (recording passes into `encoder`) and
+    /// builds its instance; a surface that can't be drawn keeps its slot, empty.
+    fn prepare_surfaces(
+        &self,
+        scene: &Scene,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> (Vec<PolychromeSprite>, Vec<Option<wgpu::BindGroup>>) {
+        let mut sprites = Vec::with_capacity(scene.surfaces.len());
+        let mut bind_groups = Vec::with_capacity(scene.surfaces.len());
+        let resources = self.resources();
+        for surface in &scene.surfaces {
+            let texture = match &surface.source {
+                gpui::SurfaceSource::Renderer(payload) => {
+                    match payload.downcast_ref::<crate::WgpuSurface>() {
+                        Some(crate::WgpuSurface::Texture(texture)) => Ok(texture.clone()),
+                        Some(crate::WgpuSurface::Pass(pass)) => pass
+                            .encode(&resources.device, &resources.queue, encoder)
+                            .map_err(|error| {
+                                log::error!("wgpu surface pass: {error:#}");
+                                "failed its pass"
+                            }),
+                        None => Err("isn't a wgpu surface"),
+                    }
+                }
+                #[allow(unreachable_patterns)]
+                _ => Err("isn't a wgpu surface"),
+            };
+            let texture = texture.and_then(|texture| {
+                if texture.device == *resources.device {
+                    Ok(texture)
+                } else {
+                    Err("is from another wgpu device than the window's")
+                }
+            });
+            match texture {
+                Ok(texture) => {
+                    let flags = surface.alpha_mode.shader_bits()
+                        | if texture.srgb {
+                            gpui::SURFACE_SRGB_FLAG
+                        } else {
+                            0
+                        };
+                    sprites.push(surface_sprite(
+                        surface,
+                        (texture.width, texture.height),
+                        flags,
+                    ));
+                    bind_groups.push(Some(
+                        self.create_texture_bind_group("surface_bind_group", &texture.view),
+                    ));
+                }
+                Err(why) => {
+                    warn_surface_once(why);
+                    sprites.push(surface_sprite(surface, (1, 1), 0));
+                    bind_groups.push(None);
+                }
+            }
+        }
+        (sprites, bind_groups)
+    }
+
     fn write_instances(
         &mut self,
         scene: &Scene,
+        surface_sprites: &[PolychromeSprite],
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
         Ok(InstanceBindings {
@@ -1647,6 +1747,11 @@ impl WgpuRendererCore {
                 "polychrome_sprites_bind_group",
                 instance_offset,
                 &scene.polychrome_sprites,
+            )?,
+            surfaces: self.write_instance_binding(
+                "surfaces_bind_group",
+                instance_offset,
+                surface_sprites,
             )?,
         })
     }
@@ -2861,6 +2966,9 @@ impl RenderingParameters {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+mod surface_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3254,5 +3362,42 @@ mod tests {
                 33.0_f32.to_bits(),
             ]
         );
+    }
+}
+
+/// A surface as a polychrome sprite: the whole texture (`width` x `height`) over its bounds,
+/// with its corners, opacity and shader flags (in `pad`).
+fn surface_sprite(
+    surface: &gpui::PaintSurface,
+    (width, height): (u32, u32),
+    flags: u32,
+) -> PolychromeSprite {
+    PolychromeSprite {
+        order: surface.order,
+        pad: flags,
+        tile: gpui::AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: gpui::AtlasTextureKind::Polychrome,
+            },
+            tile_id: gpui::TileId(0),
+            padding: 0,
+            bounds: gpui::Bounds {
+                origin: gpui::point(DevicePixels(0), DevicePixels(0)),
+                size: gpui::size(DevicePixels(width as i32), DevicePixels(height as i32)),
+            },
+        },
+        grayscale: false.into(),
+        opacity: surface.opacity,
+        bounds: surface.bounds,
+        content_mask: surface.content_mask,
+        corner_radii: surface.corner_radii,
+    }
+}
+
+fn warn_surface_once(why: &str) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!("skipping a GPU surface that {why}");
     }
 }

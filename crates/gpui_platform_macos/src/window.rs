@@ -2316,6 +2316,12 @@ impl PlatformWindow for MacWindow {
         None
     }
 
+    fn gpu_context(&self) -> Option<gpui::GpuContext> {
+        Some(gpui::GpuContext::Metal(
+            self.0.lock().renderer.device().clone(),
+        ))
+    }
+
     fn debug_state(&self) -> serde_json::Value {
         let state = self.0.lock();
         let window = state.native_window();

@@ -1495,15 +1495,8 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
-    /// The D3D11 device and immediate context this window renders with, if it renders
-    /// with D3D11.
-    #[cfg(target_os = "windows")]
-    fn d3d11_device(
-        &self,
-    ) -> Option<(
-        windows::Win32::Graphics::Direct3D11::ID3D11Device,
-        windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
-    )> {
+    /// The device this window renders with, for application-rendered surfaces.
+    fn gpu_context(&self) -> Option<crate::GpuContext> {
         None
     }
 

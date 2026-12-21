@@ -922,12 +922,38 @@ fragment float4 path_tile_fragment(
 struct SurfaceVertexOutput {
   float4 position [[position]];
   float2 texture_position;
+  uint surface_id [[flat]];
 };
 
 struct SurfaceFragmentInput {
   float4 position [[position]];
   float2 texture_position;
+  uint surface_id [[flat]];
 };
+
+// The exact sRGB encoding, inverting the sampler's decoding of an sRGB texture.
+float3 surface_linear_to_srgb(float3 linear_rgb) {
+  float3 low = linear_rgb * 12.92;
+  float3 high = 1.055 * pow(max(linear_rgb, 0.0), 1.0 / 2.4) - 0.055;
+  return mix(low, high, step(float3(0.0031308), linear_rgb));
+}
+
+// Applies a surface's alpha mode (flags bits 0-1: straight, premultiplied, opaque), an sRGB
+// view's re-encoding, its rounded corners and its opacity, for straight-alpha blending.
+float4 finish_surface(float4 color, SurfaceBounds surface, uint srgb, float2 position) {
+  uint alpha_mode = surface.flags & 3u;
+  if (alpha_mode == 1u) {
+    color.rgb = color.a > 0.0 ? color.rgb / color.a : float3(0.0);
+  } else if (alpha_mode == 2u) {
+    color.a = 1.0;
+  }
+  if (srgb != 0u) {
+    color.rgb = surface_linear_to_srgb(color.rgb);
+  }
+  float distance = quad_sdf(position, surface.bounds, surface.corner_radii);
+  color.a *= surface.opacity * saturate(0.5 - distance);
+  return color;
+}
 
 vertex SurfaceVertexOutput surface_vertex(
     uint vertex_id [[vertex_id]], uint surface_id [[instance_id]],
@@ -947,14 +973,28 @@ vertex SurfaceVertexOutput surface_vertex(
   float2 texture_position = clipped.unit_vertex;
   return SurfaceVertexOutput{
       device_position,
-      texture_position};
+      texture_position,
+      surface_id};
+}
+
+fragment float4 rgba_fragment(SurfaceFragmentInput input [[stage_in]],
+                              texture2d<float> rgba [[texture(0)]],
+                              constant SurfaceBounds *surfaces
+                              [[buffer(SurfaceInputIndex_Surfaces)]],
+                              constant uint *srgb [[buffer(SurfaceInputIndex_Srgb)]]) {
+  constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
+  float4 color = rgba.sample(linear_sampler, input.texture_position);
+  return finish_surface(color, surfaces[input.surface_id], *srgb,
+                        input.position.xy);
 }
 
 fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
                                  texture2d<float> y_texture
                                  [[texture(SurfaceInputIndex_YTexture)]],
                                  texture2d<float> cb_cr_texture
-                                 [[texture(SurfaceInputIndex_CbCrTexture)]]) {
+                                 [[texture(SurfaceInputIndex_CbCrTexture)]],
+                                 constant SurfaceBounds *surfaces
+                                 [[buffer(SurfaceInputIndex_Surfaces)]]) {
   constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear);
   const float4x4 ycbcrToRGBTransform =
       float4x4(float4(+1.0000f, +1.0000f, +1.0000f, +0.0000f),
@@ -965,7 +1005,8 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
       y_texture.sample(texture_sampler, input.texture_position).r,
       cb_cr_texture.sample(texture_sampler, input.texture_position).rg, 1.0);
 
-  return ycbcrToRGBTransform * ycbcr;
+  return finish_surface(ycbcrToRGBTransform * ycbcr, surfaces[input.surface_id], 0u,
+                        input.position.xy);
 }
 
 struct NativeViewVertexOutput {

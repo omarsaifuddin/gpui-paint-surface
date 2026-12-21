@@ -38,13 +38,20 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Breaking changes
 
+- gpui: `PaintSurface` describes any GPU surface: `source: SurfaceSource` (replacing `image_buffer` on Apple platforms, now `SurfaceSource::Surface(buffer)`), plus `corner_radii`, `opacity` and `alpha_mode`. The `surface()` element's `SurfaceSource` is the same type, and no longer implements `PartialEq`.
+
 - gpui_platform: Rename the platform backend and renderer crates: `gpui_macos`, `gpui_windows`, `gpui_linux`, `gpui_ios`, `gpui_web` and `gpui_apple` are now `gpui_platform_macos`, `gpui_platform_windows`, `gpui_platform_linux`, `gpui_platform_ios`, `gpui_platform_web` and `gpui_platform_apple`; `gpui_wgpu` and `gpui_d3d11` are now `gpui_renderer_wgpu` and `gpui_renderer_d3d11`; and `scheduler` is now `gpui_scheduler`. Update dependencies and `use` paths that name these crates directly. ([#284](https://github.com/zed-industries/gpui/pull/284))
 
 ### Added
 
-- gpui_renderer_d3d11: Draw `Window::paint_surface` on Windows, from an `ID3D11ShaderResourceView` of a 2D texture (its most detailed mip) made on the window renderer's device, with the element's opacity; other views are skipped with a warning.
-- gpui: Add `Window::d3d11_device()` on Windows, the device and immediate context the window renders with, for textures shown with `paint_surface`.
-- gpui: `PaintSurface` has an `opacity` field, the inherited element opacity.
+- gpui: Add `Window::paint_gpu_surface` and `gpu_surface()`: GPU content the application renders, drawn like an image (rounded corners, element opacity, an `AlphaMode` of straight, premultiplied or opaque, sRGB views encoded back). A `SurfaceSource` is a texture or an offscreen pass the renderer runs on its own device in its own frame (replayed with the scene): `D3D11Texture`/`D3D11` on Direct3D 11, `MetalTexture`/`Metal` and Core Video frames on Metal, and `Renderer` payloads from `gpui_renderer_wgpu::surface` on wgpu. Renderers skip sources they can't draw with a warning.
+- gpui: Add `Window::gpu_context()`, the device a window renders with (`GpuContext::D3D11`, `GpuContext::Metal`, or a renderer payload: `gpui_renderer_wgpu::context`), and `Window::d3d11_device()` on Windows.
+- gpui: Add `Window::snapped_size`, the device-pixel size GPUI gives bounds, for one texel per pixel.
+- gpui: The `surface()` element works on every platform and with every source, with its style's corner radii and opacity and an `alpha_mode`.
+- gpui: Add `SurfaceTexture` on Windows, a shader resource view checked once (2D, the drawn mip's size, its device, sRGB).
+- gpui_renderer_d3d11: Draw GPU surfaces on Windows (`Window::paint_surface` takes a view or any D3D11 source); passes run in a clean device context state of their own.
+- gpui_renderer_wgpu: Draw GPU surfaces: `WgpuTexture`, `WgpuSurfacePass` (recorded into the frame's encoder) and `WgpuSurface`, with `surface()` and `context()`.
+- gpui_platform_apple: Draw `SurfaceSource::MetalTexture` and offscreen Metal passes (`Window::paint_metal_surface`), and Core Video frames, with corners, opacity and alpha modes.
 
 ### Changed
 

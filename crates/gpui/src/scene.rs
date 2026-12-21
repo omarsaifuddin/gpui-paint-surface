@@ -1164,20 +1164,18 @@ impl From<PolychromeSprite> for Primitive {
     }
 }
 
+/// GPU content painted with [`crate::Window::paint_gpu_surface`], in scaled pixels.
 #[derive(Clone, Debug)]
 #[allow(missing_docs)]
 pub struct PaintSurface {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
     /// The element opacity inherited where it was painted, as for an image.
     pub opacity: f32,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
-    /// A view of a 2D texture made on the window renderer's D3D11 device, drawn like an
-    /// image (straight alpha). The application renders into it and owns its synchronization.
-    #[cfg(target_os = "windows")]
-    pub texture: windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
+    pub alpha_mode: crate::AlphaMode,
+    pub source: crate::SurfaceSource,
 }
 
 impl From<PaintSurface> for Primitive {
