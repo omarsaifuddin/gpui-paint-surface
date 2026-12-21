@@ -46,7 +46,7 @@ today. Both reach the display's 168 fps.
 | 64 x 256² | 6-8% / 10.2-11.8% | 109-110% / 52.5-52.7% |
 | 16 x 512² | 4% / 6.3-6.4% | 71-72% / 46.2-46.3% |
 
-In an application (candycane's liquid glass bubbles: ~20 panels rendered per frame by
+In an application (LARPlayer's liquid glass bubbles: ~20 panels rendered per frame by
 LiquidGlass's shaders on GPUI's device), switching from an earlier atlas-based route to
 `paint_surface` is pixel-identical (every pixel compared) and slightly cheaper at the display
 rate: 11.6-12.0% GPU against 13.2-16.3%, GPUI frame GPU time 0.39-0.40 ms against
@@ -59,7 +59,7 @@ Before either, the same glass on its own OpenGL context with a read back cost ~1
   application reach it? A platform-crate helper keyed by window, rather than the global
   used here.
 - **Other backends.** Implemented on D3D11 only. wgpu (Linux) would take a `wgpu::Texture`
-  on GPUI's device (#64849 asks for no wgpu types in `gpui`); candycane's wgpu path still uses
+  on GPUI's device (#64849 asks for no wgpu types in `gpui`); LARPlayer's wgpu path still uses
   an atlas hook. macOS already has `CVPixelBuffer` surfaces. Not tested: other GPUs,
   WARP, device loss with live surfaces.
 - **Synchronization and lifetime.** Same device and immediate context, so command order
