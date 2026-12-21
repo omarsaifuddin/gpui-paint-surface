@@ -42,7 +42,9 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
-- gpui_renderer_d3d11: Draw `Window::paint_surface` on Windows, from an `ID3D11ShaderResourceView` made on the window renderer's device; views from another device are skipped.
+- gpui_renderer_d3d11: Draw `Window::paint_surface` on Windows, from an `ID3D11ShaderResourceView` of a 2D texture (its most detailed mip) made on the window renderer's device, with the element's opacity; other views are skipped with a warning.
+- gpui: Add `Window::d3d11_device()` on Windows, the device and immediate context the window renders with, for textures shown with `paint_surface`.
+- gpui: `PaintSurface` has an `opacity` field, the inherited element opacity.
 
 ### Changed
 

@@ -60,7 +60,6 @@ struct DirectXAtlasTexture {
 
 impl DirectXAtlas {
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
-        crate::external::set_device(device, device_context);
         let state = AtlasState::new(DirectXAtlasTextures {
             device: device.clone(),
             device_context: device_context.clone(),
@@ -93,7 +92,6 @@ impl DirectXAtlas {
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
     ) {
-        crate::external::set_device(device, device_context);
         self.state.lock().clear(|textures| {
             textures.device = device.clone();
             textures.device_context = device_context.clone();

@@ -74,6 +74,15 @@ mod unavailable {
             match *self {}
         }
 
+        pub(crate) fn device(
+            &self,
+        ) -> Option<(
+            windows::Win32::Graphics::Direct3D11::ID3D11Device,
+            windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+        )> {
+            match *self {}
+        }
+
         pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
             match *self {}
         }

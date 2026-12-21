@@ -1170,6 +1170,8 @@ pub struct PaintSurface {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    /// The element opacity inherited where it was painted, as for an image.
+    pub opacity: f32,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
     /// A view of a 2D texture made on the window renderer's D3D11 device, drawn like an

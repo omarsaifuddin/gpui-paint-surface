@@ -6047,16 +6047,20 @@ impl Window {
             order: 0,
             bounds,
             content_mask,
+            opacity: self.element_opacity(),
             image_buffer,
         });
     }
 
     /// Paint a texture into the scene for the next frame at the current z-index, filling
-    /// `bounds` and clipped to the content mask, like an image with straight alpha.
+    /// `bounds` and clipped to the content mask, like an image: straight alpha, the element
+    /// opacity applied, and colour values taken as they are (use a UNORM view, not an sRGB
+    /// one, for the same colours as GPUI's own images).
     ///
-    /// `texture` must be a view of a 2D texture created on the D3D11 device the window renders
-    /// with; a view from another device is skipped. The application renders into the texture and
-    /// must finish writing it before the frame is drawn.
+    /// `texture` must be a shader resource view of a 2D texture (its most detailed mip is
+    /// drawn) created on the window's D3D11 device ([`Window::d3d11_device`]); any other
+    /// view is skipped with a warning. The application renders into the texture and must
+    /// finish writing it before the frame is drawn.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     #[cfg(target_os = "windows")]
@@ -6075,6 +6079,7 @@ impl Window {
             order: 0,
             bounds,
             content_mask,
+            opacity: self.element_opacity(),
             texture,
         });
     }
@@ -7988,6 +7993,25 @@ impl Window {
     /// Currently returns None on Mac and Windows.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.platform_window.gpu_specs()
+    }
+
+    /// The D3D11 device this window renders with, and its immediate context, for content
+    /// drawn into textures and shown with [`Window::paint_surface`]. `None` when the window
+    /// doesn't render with D3D11 or its device is being recovered.
+    ///
+    /// The device changes when it is lost and made again: compare it (`as_raw`) with the
+    /// one your textures were made on and remake them when it differs. Use the context
+    /// only on this window's thread, outside GPUI's own drawing (in prepaint or paint);
+    /// GPUI draws the frame later with the same context, so work submitted here is
+    /// finished, in order, before the surface is sampled.
+    #[cfg(target_os = "windows")]
+    pub fn d3d11_device(
+        &self,
+    ) -> Option<(
+        windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    )> {
+        self.platform_window.d3d11_device()
     }
 
     /// Perform titlebar double-click action.

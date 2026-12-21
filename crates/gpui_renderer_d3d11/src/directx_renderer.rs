@@ -91,6 +91,9 @@ pub struct D3D11Renderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+
+    /// Which of the scene's surfaces passed validation this frame (see `surface_sprite`).
+    drawable_surfaces: Vec<bool>,
 }
 
 /// Direct3D objects
@@ -238,12 +241,19 @@ impl D3D11Renderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            drawable_surfaces: Vec::new(),
         })
     }
 
     /// Returns the atlas used to store sprites for this renderer.
     pub fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.atlas.clone()
+    }
+
+    /// The device and immediate context this renderer draws with, unless it has lost them.
+    pub fn device(&self) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        let devices = self.devices.as_ref()?;
+        Some((devices.device.clone(), devices.device_context.clone()))
     }
 
     fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
@@ -759,10 +769,22 @@ impl D3D11Renderer {
         }
 
         if !scene.surfaces.is_empty() {
-            let sprites: Vec<PolychromeSprite> = scene.surfaces.iter().map(surface_sprite).collect();
-            self.pipelines
+            // One instance per surface, in scene order; a skipped one keeps its slot.
+            let sprites: Vec<Option<PolychromeSprite>> = scene
                 .surfaces
-                .update_buffer(&devices.device, &devices.device_context, &sprites)?;
+                .iter()
+                .map(|surface| surface_sprite(surface, &devices.device))
+                .collect();
+            self.drawable_surfaces = sprites.iter().map(Option::is_some).collect();
+            let sprites: Vec<PolychromeSprite> = sprites
+                .into_iter()
+                .map(|sprite| sprite.unwrap_or_else(|| empty_sprite()))
+                .collect();
+            self.pipelines.surfaces.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &sprites,
+            )?;
         }
 
         Ok(())
@@ -911,8 +933,12 @@ impl D3D11Renderer {
     }
 
     /// Draws `surfaces[range]`, each instance of the surface pipeline (uploaded in scene order)
-    /// with its own texture. A surface made on another device is skipped.
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface], range: std::ops::Range<usize>) -> Result<()> {
+    /// with its own texture. A surface that failed validation is skipped.
+    fn draw_surfaces(
+        &mut self,
+        surfaces: &[PaintSurface],
+        range: std::ops::Range<usize>,
+    ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let batch_params = self
             .globals
@@ -920,12 +946,10 @@ impl D3D11Renderer {
             .as_ref()
             .context("batch params buffer missing")?;
         for index in range {
-            let texture = &surfaces[index].texture;
-            // SAFETY: GetDevice only reads the view's device and adds a reference to it.
-            let device = unsafe { texture.GetDevice() };
-            if device.as_ref().map(|d| d.as_raw()) != Ok(devices.device.as_raw()) {
+            if !self.drawable_surfaces.get(index).copied().unwrap_or(false) {
                 continue;
             }
+            let texture = &surfaces[index].texture;
             self.pipelines.surfaces.draw_range_with_texture(
                 &devices.device_context,
                 &[Some(texture.clone())],
@@ -1873,32 +1897,89 @@ pub(crate) mod shader_resources {
     }
 }
 
-/// A surface as a polychrome sprite: the whole of its texture over its bounds, opaque to the
-/// sprite shader's straight alpha blend.
-fn surface_sprite(surface: &PaintSurface) -> PolychromeSprite {
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    // SAFETY: GetResource adds a reference to the view's resource; GetDesc only fills `desc`.
-    unsafe {
-        if let Ok(texture) = surface.texture.GetResource().and_then(|r| r.cast::<ID3D11Texture2D>()) {
-            texture.GetDesc(&mut desc);
+/// A surface as a polychrome sprite: the whole of its view (its most detailed mip) over its
+/// bounds, with the element's opacity, blended as straight alpha like an image. `None`, with a
+/// warning, for a view this can't draw: not of a 2D texture, or made on another device (one
+/// from before the device was lost and made again, say).
+fn surface_sprite(surface: &PaintSurface, device: &ID3D11Device) -> Option<PolychromeSprite> {
+    let view = &surface.texture;
+    // SAFETY: these calls only read the view and its resource (adding references to them).
+    let size = unsafe {
+        let same_device = view
+            .GetDevice()
+            .is_ok_and(|d| d.as_raw() == device.as_raw());
+        let mut view_desc =
+            windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC::default();
+        view.GetDesc(&mut view_desc);
+        if !same_device {
+            warn_surface_once("is from another D3D11 device than the window's");
+            return None;
         }
-    }
-    PolychromeSprite {
+        if view_desc.ViewDimension
+            != windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D
+        {
+            warn_surface_once("isn't a view of a 2D texture");
+            return None;
+        }
+        let mip = view_desc.Anonymous.Texture2D.MostDetailedMip;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        view.GetResource()
+            .and_then(|r| r.cast::<ID3D11Texture2D>())
+            .ok()?
+            .GetDesc(&mut desc);
+        gpui::size(
+            DevicePixels((desc.Width >> mip).max(1) as i32),
+            DevicePixels((desc.Height >> mip).max(1) as i32),
+        )
+    };
+    Some(PolychromeSprite {
         order: surface.order,
         pad: 0,
         tile: gpui::AtlasTile {
-            texture_id: AtlasTextureId { index: 0, kind: gpui::AtlasTextureKind::Polychrome },
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: gpui::AtlasTextureKind::Polychrome,
+            },
             tile_id: gpui::TileId(0),
             padding: 0,
             bounds: gpui::Bounds {
                 origin: gpui::point(DevicePixels(0), DevicePixels(0)),
-                size: gpui::size(DevicePixels(desc.Width as i32), DevicePixels(desc.Height as i32)),
+                size,
             },
         },
         grayscale: false.into(),
-        opacity: 1.,
+        opacity: surface.opacity,
         bounds: surface.bounds,
-        content_mask: surface.content_mask.clone(),
+        content_mask: surface.content_mask,
         corner_radii: Default::default(),
+    })
+}
+
+/// A sprite that covers nothing, holding a skipped surface's slot in the instance buffer.
+fn empty_sprite() -> PolychromeSprite {
+    PolychromeSprite {
+        order: 0,
+        pad: 0,
+        tile: gpui::AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: gpui::AtlasTextureKind::Polychrome,
+            },
+            tile_id: gpui::TileId(0),
+            padding: 0,
+            bounds: Default::default(),
+        },
+        grayscale: false.into(),
+        opacity: 0.,
+        bounds: Default::default(),
+        content_mask: Default::default(),
+        corner_radii: Default::default(),
+    }
+}
+
+fn warn_surface_once(why: &str) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!("skipping a paint_surface texture that {why}");
     }
 }
