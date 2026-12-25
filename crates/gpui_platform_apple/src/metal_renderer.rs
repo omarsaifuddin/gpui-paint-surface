@@ -1244,6 +1244,8 @@ impl MetalRenderer {
             );
         }
 
+        let mut bound_rgba = false;
+        let mut bound_srgb: Option<u32> = None;
         for (index, surface) in surfaces.iter().enumerate() {
             let gpui::SurfaceSource::Surface(image_buffer) = &surface.source else {
                 let Some(texture) = &frames[index] else {
@@ -1256,16 +1258,22 @@ impl MetalRenderer {
                         | MTLPixelFormat::BGR10_XR_sRGB
                         | MTLPixelFormat::BGRA10_XR_sRGB
                 ));
-                command_encoder.setRenderPipelineState(&self.rgba_pipeline_state);
+                if !bound_rgba {
+                    command_encoder.setRenderPipelineState(&self.rgba_pipeline_state);
+                    bound_rgba = true;
+                }
                 // SAFETY: The surface instance is uploaded above. Metal retains the sampled
                 // texture and copies the flag.
                 unsafe {
                     command_encoder.setFragmentTexture_atIndex(Some(texture), 0);
-                    command_encoder.setFragmentBytes_length_atIndex(
-                        ptr::NonNull::from(&srgb).cast(),
-                        mem::size_of_val(&srgb),
-                        SurfaceInputIndex::Srgb as usize,
-                    );
+                    if bound_srgb != Some(srgb) {
+                        command_encoder.setFragmentBytes_length_atIndex(
+                            ptr::NonNull::from(&srgb).cast(),
+                            mem::size_of_val(&srgb),
+                            SurfaceInputIndex::Srgb as usize,
+                        );
+                        bound_srgb = Some(srgb);
+                    }
                     command_encoder
                         .drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                             MTLPrimitiveType::TriangleStrip,
@@ -1277,6 +1285,7 @@ impl MetalRenderer {
                 }
                 continue;
             };
+            bound_rgba = false;
             command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
             let texture_size = size(
                 DevicePixels::from(CVPixelBufferGetWidth(image_buffer) as i32),

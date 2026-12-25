@@ -713,6 +713,54 @@ fn passes_run_in_their_own_state_and_draw() {
 }
 
 #[test]
+#[ignore = "the renderer swaps state around all passes as a group"]
+fn regression_pass_does_not_inherit_another_pass_viewport() {
+    #[derive(Debug)]
+    struct Probe {
+        clear: ClearPass,
+        inherited: std::cell::Cell<Option<bool>>,
+    }
+
+    impl gpui::D3D11Surface for Probe {
+        fn encode(
+            &self,
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+        ) -> anyhow::Result<SurfaceTexture> {
+            let mut viewport = D3D11_VIEWPORT::default();
+            let mut count = 1;
+            // SAFETY: count describes one writable viewport, alive through the call.
+            unsafe { context.RSGetViewports(&mut count, Some(&mut viewport)) };
+            self.inherited.set(Some(
+                count == 1 && viewport.Width == 1. && viewport.Height == 1.,
+            ));
+            gpui::D3D11Surface::encode(&self.clear, device, context)
+        }
+    }
+
+    let mut h = harness();
+    let first = Arc::new(ClearPass::new(&h.device, [1., 0., 0., 1.]));
+    let second = Arc::new(Probe {
+        clear: ClearPass::new(&h.device, [0., 1., 0., 1.]),
+        inherited: Default::default(),
+    });
+    let passes = vec![
+        surface(
+            first.clone() as Arc<dyn gpui::D3D11Surface>,
+            rect(0., 0., 64., 64.),
+        ),
+        surface(
+            second.clone() as Arc<dyn gpui::D3D11Surface>,
+            rect(0., 0., 32., 32.),
+        ),
+    ];
+    let image = render(&mut h.renderer, passes);
+    assert_near(&image, 16, 16, GREEN);
+    assert_eq!(first.runs.get(), 1);
+    assert_eq!(second.inherited.get(), Some(false));
+}
+
+#[test]
 fn a_replayed_scene_runs_its_passes_again() {
     let mut h = harness();
     let pass = Arc::new(ClearPass::new(&h.device, [1., 0., 0., 1.]));

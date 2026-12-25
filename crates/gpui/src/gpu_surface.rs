@@ -104,6 +104,13 @@ pub trait MetalSurface: fmt::Debug + Send + Sync {
 /// draw. Run before the frame is drawn, in paint order.
 #[cfg(target_os = "windows")]
 pub trait D3D11Surface: fmt::Debug {
+    /// Whether `encode` needs to run this frame. Return `false` when the last frame's
+    /// texture can be reused without touching the device context, so the renderer can skip
+    /// swapping device context state if no pass in the scene needs to draw.
+    fn needs_encode(&self) -> bool {
+        true
+    }
+
     /// Render on the window's device and context.
     fn encode(
         &self,

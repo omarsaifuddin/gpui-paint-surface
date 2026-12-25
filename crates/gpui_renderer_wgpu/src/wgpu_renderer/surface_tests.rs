@@ -201,13 +201,11 @@ struct ClearPass {
 impl WgpuSurfacePass for ClearPass {
     fn encode(
         &self,
-        device: &wgpu::Device,
-        _queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        ctx: &mut crate::WgpuSurfaceContext<'_>
     ) -> anyhow::Result<WgpuTexture> {
         self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let view = self.texture.create_view(&Default::default());
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("clear pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &view,
@@ -220,7 +218,7 @@ impl WgpuSurfacePass for ClearPass {
             })],
             ..Default::default()
         });
-        WgpuTexture::new(device, &self.texture)
+        WgpuTexture::from_view(ctx.device, &self.texture, view)
     }
 }
 
@@ -295,6 +293,22 @@ fn sources_it_cant_draw_are_skipped() {
     let image = render(&mut r, vec![base, other_renderer, foreign, green]);
     assert_near(&image, 32, 16, WHITE);
     assert_near(&image, 32, 48, GREEN);
+}
+
+#[test]
+#[ignore = "registration trusts the device supplied alongside the texture"]
+fn regression_mislabelled_texture_is_rejected() {
+    let r = renderer();
+    let (local, _) = device(&r);
+    let (other, queue) = gpui::block_on(async {
+        r.context
+            .adapter
+            .request_device(&wgpu::DeviceDescriptor::default())
+            .await
+    })
+    .expect("a second device");
+    let foreign = texture_on(&other, &queue, 1, &[RED], wgpu::TextureFormat::Rgba8Unorm);
+    assert!(WgpuTexture::new(&local, foreign.view.texture()).is_err());
 }
 
 #[test]

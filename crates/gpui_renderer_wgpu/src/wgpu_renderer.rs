@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -204,6 +204,8 @@ struct WgpuResources {
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
+    surface_bind_groups: FxHashMap<usize, (Weak<()>, wgpu::BindGroup)>,
+    staging_belt: wgpu::util::StagingBelt,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
@@ -1312,6 +1314,8 @@ impl WgpuRendererCore {
                 bind_group_layouts,
                 atlas_sampler,
                 atlas_texture_bind_groups: FxHashMap::default(),
+                surface_bind_groups: FxHashMap::default(),
+                staging_belt: wgpu::util::StagingBelt::new((*context.device).clone(), 64 * 1024),
                 globals_buffer,
                 globals_bind_group,
                 instance_data,
@@ -1415,8 +1419,11 @@ impl WgpuRendererCore {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("main_encoder"),
                 });
+        let (frame_submitted, frame_guard) = crate::FrameSubmitted::new();
         // Surface passes record first, so the window pass reads what they draw.
-        let (surface_sprites, surface_bind_groups) = self.prepare_surfaces(scene, &mut encoder);
+        let (surface_sprites, surface_bind_groups) =
+            self.prepare_surfaces(scene, &mut encoder, &frame_submitted);
+        self.resources_mut().staging_belt.finish();
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances(scene, &surface_sprites, &mut instance_offset)
@@ -1587,13 +1594,17 @@ impl WgpuRendererCore {
                     }
                     PrimitiveBatch::Surfaces(range) => {
                         let resources = self.resources();
+                        let mut bound = false;
                         for index in range {
                             let Some(Some(bind_group)) = surface_bind_groups.get(index) else {
                                 continue;
                             };
+                            if !bound {
+                                pass.set_pipeline(&resources.pipelines.ext_surfaces);
+                                pass.set_bind_group(1, &instance_bindings.surfaces.bind_group, &[]);
+                                bound = true;
+                            }
                             let instance = instance_bindings.surfaces.first_instance + index as u32;
-                            pass.set_pipeline(&resources.pipelines.ext_surfaces);
-                            pass.set_bind_group(1, &instance_bindings.surfaces.bind_group, &[]);
                             pass.set_bind_group(2, bind_group, &[]);
                             pass.draw(0..4, instance..instance + 1);
                         }
@@ -1607,9 +1618,11 @@ impl WgpuRendererCore {
             }
         }
 
+        frame_guard.mark_submitted();
         self.resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
+        self.resources_mut().staging_belt.recall();
         Ok(())
     }
 
@@ -1652,24 +1665,32 @@ impl WgpuRendererCore {
     /// Resolves each surface to a texture bind group (recording passes into `encoder`) and
     /// builds its instance; a surface that can't be drawn keeps its slot, empty.
     fn prepare_surfaces(
-        &self,
+        &mut self,
         scene: &Scene,
         encoder: &mut wgpu::CommandEncoder,
+        submitted: &Arc<crate::FrameSubmitted>,
     ) -> (Vec<PolychromeSprite>, Vec<Option<wgpu::BindGroup>>) {
         let mut sprites = Vec::with_capacity(scene.surfaces.len());
         let mut bind_groups = Vec::with_capacity(scene.surfaces.len());
-        let resources = self.resources();
         for surface in &scene.surfaces {
             let texture = match &surface.source {
                 gpui::SurfaceSource::Renderer(payload) => {
                     match payload.downcast_ref::<crate::WgpuSurface>() {
                         Some(crate::WgpuSurface::Texture(texture)) => Ok(texture.clone()),
-                        Some(crate::WgpuSurface::Pass(pass)) => pass
-                            .encode(&resources.device, &resources.queue, encoder)
-                            .map_err(|error| {
+                        Some(crate::WgpuSurface::Pass(pass)) => {
+                            let resources = &mut self.resources;
+                            let mut ctx = crate::WgpuSurfaceContext {
+                                device: &resources.device,
+                                queue: &resources.queue,
+                                encoder,
+                                staging_belt: &mut resources.staging_belt,
+                                submitted,
+                            };
+                            pass.encode(&mut ctx).map_err(|error| {
                                 log::error!("wgpu surface pass: {error:#}");
                                 "failed its pass"
-                            }),
+                            })
+                        }
                         None => Err("isn't a wgpu surface"),
                     }
                 }
@@ -1677,7 +1698,7 @@ impl WgpuRendererCore {
                 _ => Err("isn't a wgpu surface"),
             };
             let texture = texture.and_then(|texture| {
-                if texture.device == *resources.device {
+                if texture.device == *self.resources.device {
                     Ok(texture)
                 } else {
                     Err("is from another wgpu device than the window's")
@@ -1696,9 +1717,25 @@ impl WgpuRendererCore {
                         (texture.width, texture.height),
                         flags,
                     ));
-                    bind_groups.push(Some(
-                        self.create_texture_bind_group("surface_bind_group", &texture.view),
-                    ));
+                    let key = Arc::as_ptr(&texture.token) as usize;
+                    let bind_group = if let Some((_, cached)) =
+                        self.resources.surface_bind_groups.get(&key)
+                    {
+                        cached.clone()
+                    } else {
+                        if self.resources.surface_bind_groups.len() >= 64 {
+                            self.resources
+                                .surface_bind_groups
+                                .retain(|_, (weak, _)| weak.strong_count() > 0);
+                        }
+                        let created =
+                            self.create_texture_bind_group("surface_bind_group", &texture.view);
+                        self.resources
+                            .surface_bind_groups
+                            .insert(key, (Arc::downgrade(&texture.token), created.clone()));
+                        created
+                    };
+                    bind_groups.push(Some(bind_group));
                 }
                 Err(why) => {
                     warn_surface_once(why);

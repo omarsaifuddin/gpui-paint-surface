@@ -947,30 +947,30 @@ impl D3D11Renderer {
             return;
         };
         let (device, context) = (devices.device.clone(), devices.device_context.clone());
-        let has_passes = scene
-            .surfaces
-            .iter()
-            .any(|surface| matches!(surface.source, SurfaceSource::D3D11(_)));
-        // Passes run in a clean state of their own; GPUI's comes back after.
         let mut saved_state = None;
-        if has_passes {
-            if self.pass_state.is_none() {
-                self.pass_state = create_pass_state(&device);
-            }
-            if let (Some(context1), Some(pass_state)) =
-                (devices.device_context1.as_ref(), self.pass_state.as_ref())
-            {
-                // SAFETY: both states belong to this device; the swap is undone below.
-                unsafe { context1.SwapDeviceContextState(pass_state, Some(&mut saved_state)) };
-            }
-        }
         for surface in &scene.surfaces {
             let texture = match &surface.source {
                 SurfaceSource::D3D11Texture(texture) => Ok(texture.clone()),
-                SurfaceSource::D3D11(pass) => pass.encode(&device, &context).map_err(|error| {
-                    log::error!("D3D11 surface pass: {error:#}");
-                    "failed its pass"
-                }),
+                SurfaceSource::D3D11(pass) => {
+                    if saved_state.is_none() && pass.needs_encode() {
+                        if self.pass_state.is_none() {
+                            self.pass_state = create_pass_state(&device);
+                        }
+                        if let (Some(context1), Some(pass_state)) =
+                            (devices.device_context1.as_ref(), self.pass_state.as_ref())
+                        {
+                            // SAFETY: both states belong to this device; the swap is undone below.
+                            unsafe {
+                                context1
+                                    .SwapDeviceContextState(pass_state, Some(&mut saved_state))
+                            };
+                        }
+                    }
+                    pass.encode(&device, &context).map_err(|error| {
+                        log::error!("D3D11 surface pass: {error:#}");
+                        "failed its pass"
+                    })
+                }
                 _ => Err("isn't a D3D11 surface"),
             };
             let checked = texture.and_then(|texture| {
@@ -1018,18 +1018,48 @@ impl D3D11Renderer {
             .as_ref()
             .context("batch params buffer missing")?;
         let _ = surfaces;
+        let pipeline = &self.pipelines.surfaces;
+        let mut bound = false;
         for index in range {
             let Some(Some(view)) = self.surface_views.get(index) else {
                 continue;
             };
-            self.pipelines.surfaces.draw_range_with_texture(
-                &devices.device_context,
-                &[Some(view.clone())],
-                batch_params,
-                slice::from_ref(&self.globals.sampler),
-                index as u32,
-                1,
-            )?;
+            pipeline.ensure_range(index as u32, 1)?;
+            if !bound {
+                set_pipeline_state(
+                    &devices.device_context,
+                    slice::from_ref(&pipeline.instances.view),
+                    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+                    &pipeline.vertex,
+                    &pipeline.fragment,
+                    &pipeline.blend_state,
+                    &pipeline.depth_stencil_state,
+                );
+                unsafe {
+                    devices
+                        .device_context
+                        .PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
+                }
+                bound = true;
+            }
+            update_batch_start(&devices.device_context, batch_params, index as u32)?;
+            let srv = [Some(view.clone())];
+            unsafe {
+                devices.device_context.VSSetShaderResources(0, Some(&srv));
+                devices.device_context.PSSetShaderResources(0, Some(&srv));
+                devices.device_context.DrawInstanced(4, 1, 0, 0);
+            }
+        }
+        if bound {
+            let unbound = [None];
+            unsafe {
+                devices
+                    .device_context
+                    .VSSetShaderResources(0, Some(&unbound));
+                devices
+                    .device_context
+                    .PSSetShaderResources(0, Some(&unbound));
+            }
         }
         Ok(())
     }
