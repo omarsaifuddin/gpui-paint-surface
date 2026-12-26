@@ -199,10 +199,7 @@ struct ClearPass {
 }
 
 impl WgpuSurfacePass for ClearPass {
-    fn encode(
-        &self,
-        ctx: &mut crate::WgpuSurfaceContext<'_>
-    ) -> anyhow::Result<WgpuTexture> {
+    fn encode(&self, ctx: &mut crate::WgpuSurfaceContext<'_>) -> anyhow::Result<WgpuTexture> {
         self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let view = self.texture.create_view(&Default::default());
         ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -347,4 +344,52 @@ fn textures_it_cant_sample_are_rejected_when_made() {
         texture_binding_view_dimension: None,
     });
     assert!(WgpuTexture::new(&device, &array).is_err());
+}
+
+#[test]
+fn dropped_surface_textures_are_pruned_from_bind_group_cache() {
+    let mut r = renderer();
+    for step in 0..20u8 {
+        let transient = surface(texture(
+            &r,
+            1,
+            &[[step, 0, 0, 255]],
+            wgpu::TextureFormat::Rgba8Unorm,
+        ));
+        render(&mut r, vec![paint(transient, rect(0., 0., 64., 64.))]);
+    }
+    let live = solid(&r, WHITE);
+    render(&mut r, vec![paint(live, rect(0., 0., 64., 64.))]);
+    assert_eq!(r.core.resources.surface_bind_groups.len(), 1);
+    render(&mut r, vec![]);
+    assert!(r.core.resources.surface_bind_groups.is_empty());
+}
+
+#[test]
+fn premultiplied_surfaces_preserve_additive_glow_and_bright_highlights() {
+    let mut r = renderer();
+    let base = paint(solid(&r, [0, 0, 0, 255]), rect(0., 0., 64., 64.));
+    let mut additive = paint(
+        surface(texture(
+            &r,
+            1,
+            &[[200, 100, 0, 0]],
+            wgpu::TextureFormat::Rgba8Unorm,
+        )),
+        rect(0., 0., 64., 32.),
+    );
+    additive.alpha_mode = AlphaMode::Premultiplied;
+    let mut bright = paint(
+        surface(texture(
+            &r,
+            1,
+            &[[200, 0, 0, 51]],
+            wgpu::TextureFormat::Rgba8Unorm,
+        )),
+        rect(0., 32., 64., 32.),
+    );
+    bright.alpha_mode = AlphaMode::Premultiplied;
+    let image = render(&mut r, vec![base, additive, bright]);
+    assert_near(&image, 32, 16, [200, 100, 0, 255]);
+    assert_near(&image, 32, 48, [200, 0, 0, 255]);
 }

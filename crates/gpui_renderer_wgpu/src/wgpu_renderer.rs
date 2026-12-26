@@ -975,6 +975,12 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        let premultiplied_target = wgpu::ColorTargetState {
+            format: surface_format,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+
         let ext_surfaces = create_pipeline(
             "ext_surfaces",
             "vs_ext_surface",
@@ -983,7 +989,7 @@ impl WgpuRendererCore {
             &layouts.instances,
             Some(&layouts.texture),
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target.clone())],
+            &[Some(premultiplied_target)],
             false,
             &shader_module,
         );
@@ -1718,23 +1724,17 @@ impl WgpuRendererCore {
                         flags,
                     ));
                     let key = Arc::as_ptr(&texture.token) as usize;
-                    let bind_group = if let Some((_, cached)) =
-                        self.resources.surface_bind_groups.get(&key)
-                    {
-                        cached.clone()
-                    } else {
-                        if self.resources.surface_bind_groups.len() >= 64 {
+                    let bind_group =
+                        if let Some((_, cached)) = self.resources.surface_bind_groups.get(&key) {
+                            cached.clone()
+                        } else {
+                            let created =
+                                self.create_texture_bind_group("surface_bind_group", &texture.view);
                             self.resources
                                 .surface_bind_groups
-                                .retain(|_, (weak, _)| weak.strong_count() > 0);
-                        }
-                        let created =
-                            self.create_texture_bind_group("surface_bind_group", &texture.view);
-                        self.resources
-                            .surface_bind_groups
-                            .insert(key, (Arc::downgrade(&texture.token), created.clone()));
-                        created
-                    };
+                                .insert(key, (Arc::downgrade(&texture.token), created.clone()));
+                            created
+                        };
                     bind_groups.push(Some(bind_group));
                 }
                 Err(why) => {
@@ -1744,6 +1744,11 @@ impl WgpuRendererCore {
                 }
             }
         }
+        // Passes can replace their output during encode. Sweep once after all passes,
+        // including on cache hits and frames where the last surface disappeared.
+        self.resources
+            .surface_bind_groups
+            .retain(|_, (weak, _)| weak.strong_count() > 0);
         (sprites, bind_groups)
     }
 

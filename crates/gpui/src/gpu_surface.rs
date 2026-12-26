@@ -104,10 +104,18 @@ pub trait MetalSurface: fmt::Debug + Send + Sync {
 /// draw. Run before the frame is drawn, in paint order.
 #[cfg(target_os = "windows")]
 pub trait D3D11Surface: fmt::Debug {
-    /// Whether `encode` needs to run this frame. Return `false` when the last frame's
-    /// texture can be reused without touching the device context, so the renderer can skip
-    /// swapping device context state if no pass in the scene needs to draw.
+    /// Legacy hint. The renderer ignores this because the device can change during replay.
+    #[deprecated(note = "implement needs_encode_on to check the current device")]
     fn needs_encode(&self) -> bool {
+        true
+    }
+
+    /// Return false only if `encode` can return a cached texture on this device without
+    /// touching the context. GPUI still calls `encode` but can skip the context state swap.
+    fn needs_encode_on(
+        &self,
+        _device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    ) -> bool {
         true
     }
 

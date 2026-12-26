@@ -1491,16 +1491,22 @@ fn fs_ext_surface(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     var color = textureSample(t_sprite, s_sprite, input.tile_position);
     let sprite = load_poly_sprite(input.sprite_id);
     let alpha_mode = sprite.pad & 3u;
+    let srgb = (sprite.pad & 4u) != 0u;
+    let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    let mask = input.opacity * saturate(0.5 - distance);
     if (alpha_mode == 1u) {
-        color = vec4<f32>(select(vec3<f32>(0.0), color.rgb / color.a, color.a > 0.0), color.a);
-    } else if (alpha_mode == 2u) {
-        color.a = 1.0;
+        if (srgb) {
+            // Keep additive pixels at full intensity and avoid dividing by zero.
+            let scale = select(1.0, color.a, color.a > 0.0);
+            color = vec4<f32>(surface_linear_to_srgb(color.rgb / scale) * scale, color.a);
+        }
+        return vec4<f32>(color.rgb * mask, color.a * mask);
     }
-    if ((sprite.pad & 4u) != 0u) {
+    if (srgb) {
         color = vec4<f32>(surface_linear_to_srgb(color.rgb), color.a);
     }
-    let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
-    return blend_color(color, input.opacity * saturate(0.5 - distance));
+    let alpha = select(color.a, 1.0, alpha_mode == 2u) * mask;
+    return vec4<f32>(color.rgb * alpha, alpha);
 }
 
 // --- surfaces --- //

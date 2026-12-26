@@ -713,7 +713,6 @@ fn passes_run_in_their_own_state_and_draw() {
 }
 
 #[test]
-#[ignore = "the renderer swaps state around all passes as a group"]
 fn regression_pass_does_not_inherit_another_pass_viewport() {
     #[derive(Debug)]
     struct Probe {
@@ -834,5 +833,94 @@ fn after_device_recovery_old_textures_are_skipped_and_new_ones_draw() {
     );
     assert_near(&image, 32, 16, WHITE);
     assert_near(&image, 32, 48, BLUE);
+    h.device = device;
+}
+
+#[test]
+fn premultiplied_surfaces_preserve_additive_glow_and_bright_highlights() {
+    let mut h = harness();
+    let mut additive = surface(solid(&h.device, [200, 100, 0, 0]), rect(0., 0., 64., 32.));
+    additive.alpha_mode = AlphaMode::Premultiplied;
+    let mut bright = surface(solid(&h.device, [200, 0, 0, 51]), rect(0., 32., 64., 32.));
+    bright.alpha_mode = AlphaMode::Premultiplied;
+    let image = render(
+        &mut h.renderer,
+        vec![
+            surface(solid(&h.device, [0, 0, 0, 255]), rect(0., 0., 64., 64.)),
+            additive,
+            bright,
+        ],
+    );
+    assert_near(&image, 32, 16, [200, 100, 0, 255]);
+    assert_near(&image, 32, 48, [200, 0, 0, 255]);
+}
+
+#[test]
+fn cached_pass_checking_device_in_needs_encode_on_isolates_state_after_recovery() {
+    #[derive(Debug)]
+    struct CachedPass {
+        cached: std::cell::RefCell<Option<(usize, ClearPass)>>,
+    }
+
+    impl gpui::D3D11Surface for CachedPass {
+        fn needs_encode_on(&self, device: &ID3D11Device) -> bool {
+            self.cached
+                .borrow()
+                .as_ref()
+                .is_none_or(|(id, _)| *id != device.as_raw() as usize)
+        }
+
+        fn encode(
+            &self,
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+        ) -> anyhow::Result<SurfaceTexture> {
+            let id = device.as_raw() as usize;
+            let mut slot = self.cached.borrow_mut();
+            if slot.as_ref().is_none_or(|(made, _)| *made != id) {
+                let clear = ClearPass::new(device, [0., 0., 1., 1.]);
+                let out = gpui::D3D11Surface::encode(&clear, device, context)?;
+                *slot = Some((id, clear));
+                return Ok(out);
+            }
+            SurfaceTexture::new(slot.as_ref().unwrap().1.view.clone())
+        }
+    }
+
+    let mut h = harness();
+    let pass = Arc::new(CachedPass {
+        cached: Default::default(),
+    });
+    // Frame 1 encodes on device 1; Frame 2 skips encoding (needs_encode_on == false).
+    for _ in 0..2 {
+        let image = render(
+            &mut h.renderer,
+            vec![surface(
+                pass.clone() as Arc<dyn gpui::D3D11Surface>,
+                rect(0., 0., 32., 64.),
+            )],
+        );
+        assert_near(&image, 16, 32, BLUE);
+    }
+    assert_eq!(pass.cached.borrow().as_ref().unwrap().1.runs.get(), 1);
+
+    // Device recovery creates device 2: needs_encode_on(&device2) returns true, so GPUI swaps
+    // context state before ClearPass binds its 1x1 scissor rect, leaving the right half intact.
+    let replacement = D3D11Session::new(true).unwrap();
+    replacement.recover_renderer(&mut h.renderer).unwrap();
+    h.renderer.mark_drawable();
+    let (device, _) = h.renderer.device().unwrap();
+    let image = render(
+        &mut h.renderer,
+        vec![
+            surface(
+                pass.clone() as Arc<dyn gpui::D3D11Surface>,
+                rect(0., 0., 32., 64.),
+            ),
+            surface(solid(&device, GREEN), rect(32., 0., 32., 64.)),
+        ],
+    );
+    assert_near(&image, 16, 32, BLUE);
+    assert_near(&image, 48, 32, GREEN);
     h.device = device;
 }

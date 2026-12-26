@@ -25,9 +25,9 @@ use objc2_metal::{
     MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
     MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource as _,
     MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage, MTLViewport,
+    MTLTextureType, MTLTextureUsage, MTLViewport,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
@@ -293,7 +293,7 @@ impl MetalRenderer {
             "path_tile_vertex",
             "path_tile_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(MTLBlendFactor::SourceAlpha),
         )?;
         let shadows_pipeline_state = build_pipeline_state(
             &device,
@@ -302,7 +302,7 @@ impl MetalRenderer {
             "shadow_vertex",
             "shadow_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(MTLBlendFactor::SourceAlpha),
         )?;
         let quads_pipeline_state = build_pipeline_state(
             &device,
@@ -311,7 +311,7 @@ impl MetalRenderer {
             "quad_vertex",
             "quad_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(MTLBlendFactor::SourceAlpha),
         )?;
         let opaque_quads_pipeline_state = build_pipeline_state(
             &device,
@@ -320,7 +320,7 @@ impl MetalRenderer {
             "opaque_quad_vertex",
             "opaque_quad_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            false,
+            None,
         )?;
         let underlines_pipeline_state = build_pipeline_state(
             &device,
@@ -329,7 +329,7 @@ impl MetalRenderer {
             "underline_vertex",
             "underline_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(MTLBlendFactor::SourceAlpha),
         )?;
         let monochrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -338,7 +338,7 @@ impl MetalRenderer {
             "monochrome_sprite_vertex",
             "monochrome_sprite_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(MTLBlendFactor::SourceAlpha),
         )?;
         let polychrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -347,7 +347,7 @@ impl MetalRenderer {
             "polychrome_sprite_vertex",
             "polychrome_sprite_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(MTLBlendFactor::SourceAlpha),
         )?;
         let rgba_pipeline_state = build_pipeline_state(
             &device,
@@ -356,7 +356,7 @@ impl MetalRenderer {
             "surface_vertex",
             "rgba_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(MTLBlendFactor::One),
         )?;
         let surfaces_pipeline_state = build_pipeline_state(
             &device,
@@ -365,7 +365,7 @@ impl MetalRenderer {
             "surface_vertex",
             "surface_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            true,
+            Some(MTLBlendFactor::One),
         )?;
         // Blending is off so that the transparent output replaces what was drawn beneath it.
         let native_views_pipeline_state = build_pipeline_state(
@@ -375,7 +375,7 @@ impl MetalRenderer {
             "native_view_vertex",
             "native_view_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            false,
+            None,
         )?;
 
         let depth_write_state = build_depth_stencil_state(&device, true)?;
@@ -735,17 +735,24 @@ impl MetalRenderer {
         let frames: Vec<_> = scene
             .surfaces
             .iter()
-            .map(|surface| match &surface.source {
-                gpui::SurfaceSource::Surface(_) => None,
-                gpui::SurfaceSource::MetalTexture(texture) => Some(texture.clone()),
-                gpui::SurfaceSource::Metal(frame) => frame
-                    .encode(&self.device, &command_buffer)
-                    .map_err(|error| log::error!("Metal surface pass: {error:#}"))
-                    .ok(),
-                gpui::SurfaceSource::Renderer(_) => {
-                    log::warn!("skipping a GPU surface that isn't a Metal surface");
-                    None
+            .map(|surface| {
+                let candidate = match &surface.source {
+                    gpui::SurfaceSource::Surface(_) => return None,
+                    gpui::SurfaceSource::MetalTexture(texture) => Some(texture.clone()),
+                    gpui::SurfaceSource::Metal(frame) => frame
+                        .encode(&self.device, &command_buffer)
+                        .map_err(|error| log::error!("Metal surface pass: {error:#}"))
+                        .ok(),
+                    gpui::SurfaceSource::Renderer(_) => {
+                        warn_surface_once("isn't a Metal surface");
+                        None
+                    }
+                }?;
+                if let Err(why) = check_surface_texture(&self.device, &candidate) {
+                    warn_surface_once(why);
+                    return None;
                 }
+                Some(candidate)
             })
             .collect();
         let alpha = if self.opaque { 1. } else { 0. };
@@ -1285,17 +1292,15 @@ impl MetalRenderer {
                 }
                 continue;
             };
-            bound_rgba = false;
-            command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
+            let pixel_format = CVPixelBufferGetPixelFormatType(image_buffer);
+            if pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
+                warn_surface_once("has an unsupported CoreVideo pixel format");
+                continue;
+            }
+
             let texture_size = size(
                 DevicePixels::from(CVPixelBufferGetWidth(image_buffer) as i32),
                 DevicePixels::from(CVPixelBufferGetHeight(image_buffer) as i32),
-            );
-
-            let pixel_format = CVPixelBufferGetPixelFormatType(image_buffer);
-            anyhow::ensure!(
-                pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                "unsupported surface pixel format: {pixel_format:#x}"
             );
 
             let plane_texture = |plane, format| -> Result<CFRetained<CVMetalTexture>> {
@@ -1325,12 +1330,29 @@ impl MetalRenderer {
                 // SAFETY: The successful create call transfers ownership of this non-null texture.
                 Ok(unsafe { CFRetained::from_raw(texture) })
             };
-            let y_texture = plane_texture(0, MTLPixelFormat::R8Unorm)?;
-            let cb_cr_texture = plane_texture(1, MTLPixelFormat::RG8Unorm)?;
-            let y_metal_texture =
-                CVMetalTextureGetTexture(&y_texture).context("retrieving luma Metal texture")?;
-            let cb_cr_metal_texture = CVMetalTextureGetTexture(&cb_cr_texture)
-                .context("retrieving chroma Metal texture")?;
+            let planes = (|| -> Result<_> {
+                let y_texture = plane_texture(0, MTLPixelFormat::R8Unorm)?;
+                let cb_cr_texture = plane_texture(1, MTLPixelFormat::RG8Unorm)?;
+                let y_metal_texture = CVMetalTextureGetTexture(&y_texture)
+                    .context("retrieving luma Metal texture")?;
+                let cb_cr_metal_texture = CVMetalTextureGetTexture(&cb_cr_texture)
+                    .context("retrieving chroma Metal texture")?;
+                Ok((
+                    y_texture,
+                    cb_cr_texture,
+                    y_metal_texture,
+                    cb_cr_metal_texture,
+                ))
+            })();
+            let (y_texture, cb_cr_texture, y_metal_texture, cb_cr_metal_texture) = match planes {
+                Ok(planes) => planes,
+                Err(error) => {
+                    log::error!("CoreVideo surface: {error:#}");
+                    continue;
+                }
+            };
+            bound_rgba = false;
+            command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
 
             // SAFETY: The size is copied from a live value, and both planes match their shader texture slots.
             // The frame completion handler retains the CoreVideo wrappers until GPU reads finish.
@@ -1438,6 +1460,31 @@ fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<Rgb
     RgbaImage::from_raw(width, height, pixels).context("creating RGBA image from pixel data")
 }
 
+fn check_surface_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    texture: &ProtocolObject<dyn MTLTexture>,
+) -> std::result::Result<(), &'static str> {
+    if texture.device().registryID() != device.registryID() {
+        return Err("is from another Metal device than the window's");
+    }
+    if texture.textureType() != MTLTextureType::Type2D || texture.sampleCount() != 1 {
+        return Err("isn't a single-sampled 2D Metal texture");
+    }
+    if !texture.usage().contains(MTLTextureUsage::ShaderRead) {
+        return Err("lacks ShaderRead usage");
+    }
+    Ok(())
+}
+
+fn warn_surface_once(why: &'static str) {
+    static WARNED: std::sync::OnceLock<
+        parking_lot::Mutex<std::collections::HashSet<&'static str>>,
+    > = std::sync::OnceLock::new();
+    if WARNED.get_or_init(Default::default).lock().insert(why) {
+        log::warn!("skipping GPU surface that {why}");
+    }
+}
+
 fn build_pipeline_state(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
@@ -1445,7 +1492,7 @@ fn build_pipeline_state(
     vertex_fn_name: &str,
     fragment_fn_name: &str,
     pixel_format: MTLPixelFormat,
-    blending: bool,
+    src_rgb_factor: Option<MTLBlendFactor>,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
     let vertex_fn = library
         .newFunctionWithName(&NSString::from_str(vertex_fn_name))
@@ -1461,10 +1508,10 @@ fn build_pipeline_state(
     // SAFETY: Index zero is within the pipeline's color attachment array.
     let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
     color_attachment.setPixelFormat(pixel_format);
-    color_attachment.setBlendingEnabled(blending);
+    color_attachment.setBlendingEnabled(src_rgb_factor.is_some());
     color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
     color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+    color_attachment.setSourceRGBBlendFactor(src_rgb_factor.unwrap_or(MTLBlendFactor::One));
     color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
     color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
@@ -2005,7 +2052,7 @@ mod surface_tests {
         MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default()))).unwrap()
     }
 
-    /// A shared `width`-wide texture of RGBA texels (top row first) in `format`.
+    /// A CPU-writable `width`-wide texture of RGBA texels (top row first) in `format`.
     fn texture(
         device: &ProtocolObject<dyn MTLDevice>,
         width: usize,
@@ -2021,7 +2068,13 @@ mod surface_tests {
         }
         descriptor.setPixelFormat(format);
         descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
-        descriptor.setStorageMode(MTLStorageMode::Shared);
+        descriptor.setStorageMode(
+            if cfg!(target_os = "ios") || device.supportsFamily(MTLGPUFamily::Apple1) {
+                MTLStorageMode::Shared
+            } else {
+                MTLStorageMode::Managed
+            },
+        );
         let texture = device.newTextureWithDescriptor(&descriptor).unwrap();
         let bgra: Vec<u8> = rgba
             .iter()
@@ -2247,5 +2300,51 @@ mod surface_tests {
             ],
         );
         assert_near(&image, 32, 32, WHITE);
+    }
+
+    #[test]
+    fn premultiplied_surfaces_preserve_additive_glow_and_skip_unusable_textures() {
+        let mut r = renderer();
+        let black = texture(&r.device, 1, &[[0, 0, 0, 255]], MTLPixelFormat::BGRA8Unorm);
+        let glow = texture(
+            &r.device,
+            1,
+            &[[200, 100, 0, 0]],
+            MTLPixelFormat::BGRA8Unorm,
+        );
+        let mut additive = surface(SurfaceSource::MetalTexture(glow), rect(0., 0., 64., 32.));
+        additive.alpha_mode = AlphaMode::Premultiplied;
+        let highlight = texture(&r.device, 1, &[[200, 0, 0, 51]], MTLPixelFormat::BGRA8Unorm);
+        let mut bright = surface(
+            SurfaceSource::MetalTexture(highlight),
+            rect(0., 32., 64., 32.),
+        );
+        bright.alpha_mode = AlphaMode::Premultiplied;
+
+        let desc = MTLTextureDescriptor::new();
+        // SAFETY: 1x1 render-target-only texture without ShaderRead usage.
+        unsafe {
+            desc.setWidth(1);
+            desc.setHeight(1);
+        }
+        desc.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        desc.setUsage(MTLTextureUsage::RenderTarget);
+        desc.setStorageMode(MTLStorageMode::Private);
+        let non_readable = r.device.newTextureWithDescriptor(&desc).unwrap();
+
+        let image = render(
+            &mut r,
+            vec![
+                surface(SurfaceSource::MetalTexture(black), rect(0., 0., 64., 64.)),
+                additive,
+                bright,
+                surface(
+                    SurfaceSource::MetalTexture(non_readable),
+                    rect(0., 0., 64., 64.),
+                ),
+            ],
+        );
+        assert_near(&image, 32, 16, [200, 100, 0, 255]);
+        assert_near(&image, 32, 48, [200, 0, 0, 255]);
     }
 }

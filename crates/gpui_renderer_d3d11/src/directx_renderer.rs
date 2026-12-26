@@ -31,10 +31,10 @@ use windows::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_SHADER_RESOURCE,
-                D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC1_COLOR,
-                D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR,
-                D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH,
-                D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
+                D3D11_BLEND, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
+                D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
+                D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
                 D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
                 D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
                 D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
@@ -952,7 +952,8 @@ impl D3D11Renderer {
             let texture = match &surface.source {
                 SurfaceSource::D3D11Texture(texture) => Ok(texture.clone()),
                 SurfaceSource::D3D11(pass) => {
-                    if saved_state.is_none() && pass.needs_encode() {
+                    let needs_context = pass.needs_encode_on(&device);
+                    if saved_state.is_none() && needs_context {
                         if self.pass_state.is_none() {
                             self.pass_state = create_pass_state(&device);
                         }
@@ -961,15 +962,24 @@ impl D3D11Renderer {
                         {
                             // SAFETY: both states belong to this device; the swap is undone below.
                             unsafe {
-                                context1
-                                    .SwapDeviceContextState(pass_state, Some(&mut saved_state))
+                                context1.SwapDeviceContextState(pass_state, Some(&mut saved_state))
                             };
                         }
                     }
-                    pass.encode(&device, &context).map_err(|error| {
-                        log::error!("D3D11 surface pass: {error:#}");
-                        "failed its pass"
-                    })
+                    if needs_context && saved_state.is_none() {
+                        Err("cannot run without an isolated D3D11 context state")
+                    } else {
+                        let result = pass.encode(&device, &context);
+                        if needs_context {
+                            // SAFETY: only the isolated pass state is bound. Release its bindings
+                            // even on error so neither the next pass nor the next frame inherits them.
+                            unsafe { context.ClearState() };
+                        }
+                        result.map_err(|error| {
+                            log::error!("D3D11 surface pass: {error:#}");
+                            "failed its pass"
+                        })
+                    }
                 }
                 _ => Err("isn't a D3D11 surface"),
             };
@@ -1173,21 +1183,21 @@ impl DirectXRenderPipelines {
             "shadow_pipeline",
             ShaderModule::Shadow,
             4,
-            create_blend_state(device)?,
+            create_blend_state(device, D3D11_BLEND_SRC_ALPHA)?,
         )?;
         let quad_pipeline = PipelineState::new(
             device,
             "quad_pipeline",
             ShaderModule::Quad,
             64,
-            create_blend_state(device)?,
+            create_blend_state(device, D3D11_BLEND_SRC_ALPHA)?,
         )?;
         let path_tile_pipeline = PipelineState::new(
             device,
             "path_tile_pipeline",
             ShaderModule::PathTile,
             64,
-            create_blend_state(device)?,
+            create_blend_state(device, D3D11_BLEND_SRC_ALPHA)?,
         )?;
         let path_curves = StructuredBuffer::new(device, "path_curves", 256)?;
         let path_paints = StructuredBuffer::new(device, "path_paints", 64)?;
@@ -1196,14 +1206,14 @@ impl DirectXRenderPipelines {
             "underline_pipeline",
             ShaderModule::Underline,
             4,
-            create_blend_state(device)?,
+            create_blend_state(device, D3D11_BLEND_SRC_ALPHA)?,
         )?;
         let mono_sprites = PipelineState::new(
             device,
             "monochrome_sprite_pipeline",
             ShaderModule::MonochromeSprite,
             512,
-            create_blend_state(device)?,
+            create_blend_state(device, D3D11_BLEND_SRC_ALPHA)?,
         )?;
         let subpixel_sprites = PipelineState::new(
             device,
@@ -1217,14 +1227,14 @@ impl DirectXRenderPipelines {
             "polychrome_sprite_pipeline",
             ShaderModule::PolychromeSprite,
             16,
-            create_blend_state(device)?,
+            create_blend_state(device, D3D11_BLEND_SRC_ALPHA)?,
         )?;
         let surfaces = PipelineState::new(
             device,
             "surface_pipeline",
             ShaderModule::Surface,
             4,
-            create_blend_state(device)?,
+            create_blend_state(device, D3D11_BLEND_ONE)?,
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
@@ -1717,16 +1727,17 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
 #[inline]
-fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+fn create_blend_state(device: &ID3D11Device, source: D3D11_BLEND) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0].BlendEnable = true.into();
     desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
     desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    desc.RenderTarget[0].SrcBlend = source;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    // SAFETY: `desc` is a valid blend state descriptor on `device`.
     unsafe {
         let mut state = None;
         device.CreateBlendState(&desc, Some(&mut state))?;

@@ -939,20 +939,24 @@ float3 surface_linear_to_srgb(float3 linear_rgb) {
 }
 
 // Applies a surface's alpha mode (flags bits 0-1: straight, premultiplied, opaque), an sRGB
-// view's re-encoding, its rounded corners and its opacity, for straight-alpha blending.
+// view's re-encoding, its rounded corners and its opacity, for premultiplied-alpha blending.
 float4 finish_surface(float4 color, SurfaceBounds surface, uint srgb, float2 position) {
   uint alpha_mode = surface.flags & 3u;
+  float distance = quad_sdf(position, surface.bounds, surface.corner_radii);
+  float mask = surface.opacity * saturate(0.5 - distance);
   if (alpha_mode == 1u) {
-    color.rgb = color.a > 0.0 ? color.rgb / color.a : float3(0.0);
-  } else if (alpha_mode == 2u) {
-    color.a = 1.0;
+    if (srgb != 0u) {
+      color.rgb = color.a > 0.0
+          ? surface_linear_to_srgb(color.rgb / color.a) * color.a
+          : surface_linear_to_srgb(color.rgb);
+    }
+    return float4(color.rgb * mask, color.a * mask);
   }
   if (srgb != 0u) {
     color.rgb = surface_linear_to_srgb(color.rgb);
   }
-  float distance = quad_sdf(position, surface.bounds, surface.corner_radii);
-  color.a *= surface.opacity * saturate(0.5 - distance);
-  return color;
+  float alpha = (alpha_mode == 2u ? 1.0 : color.a) * mask;
+  return float4(color.rgb * alpha, alpha);
 }
 
 vertex SurfaceVertexOutput surface_vertex(

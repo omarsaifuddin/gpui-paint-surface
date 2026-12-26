@@ -1451,15 +1451,20 @@ float4 surface_fragment(PolychromeSpriteFragmentInput input): SV_Target {
     float4 color = t_sprite.Sample(s_sprite, input.tile_position);
     PolychromeSprite sprite = poly_sprites[input.sprite_id];
     uint alpha_mode = sprite.pad & SURFACE_ALPHA_MASK;
+    bool srgb = (sprite.pad & SURFACE_SRGB) != 0u;
+    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    float mask = input.opacity * saturate(0.5 - distance);
     if (alpha_mode == SURFACE_PREMULTIPLIED) {
-        color.rgb = color.a > 0.0 ? color.rgb / color.a : float3(0.0, 0.0, 0.0);
-    } else if (alpha_mode == SURFACE_OPAQUE) {
-        color.a = 1.0;
+        if (srgb) {
+            color.rgb = color.a > 0.0
+                ? surface_linear_to_srgb(color.rgb / color.a) * color.a
+                : surface_linear_to_srgb(color.rgb);
+        }
+        return float4(color.rgb * mask, color.a * mask);
     }
-    if ((sprite.pad & SURFACE_SRGB) != 0u) {
+    if (srgb) {
         color.rgb = surface_linear_to_srgb(color.rgb);
     }
-    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
-    color.a *= input.opacity * saturate(0.5 - distance);
-    return color;
+    float alpha = (alpha_mode == SURFACE_OPAQUE ? 1.0 : color.a) * mask;
+    return float4(color.rgb * alpha, alpha);
 }
